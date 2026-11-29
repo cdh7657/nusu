@@ -1144,6 +1144,7 @@ function leakDev2(H){var c=H.leak,x=lkState(H),st=LK.st[c]||{},A=LK.al[c]||[],he
    +'<div class="item"><span class="m"><span class="t">지금 유량 · 압력</span></span><span class="tag">'+(st.q!=null?(+st.q).toFixed(1):"-")+' L/분 · '+(st.p!=null?(+st.p).toFixed(2):"-")+' bar</span></div></div>'
    +(closed?'<button type="button" class="btn hot" id="l2Open">밸브 열기 (2시간 자동잠금 안 함)</button>':'')
    +'<div class="big2"><button type="button" class="btn'+(st.away?' hot':'')+'" id="l2Away">'+(st.away?"집 비움 끄기":"집 비움")+'</button><button type="button" class="btn'+(st.trickle?' hot':'')+'" id="l2Tr">'+(st.trickle?"물 틀어둠 끄기":"물 틀어둠 (동파 방지)")+'</button></div>'
+   +'<button type="button" class="btn ghost" id="l2Auto">'+(st.autoLock?"이상 때 자동 잠금: 켜짐 (끄기)":"이상 때 자동 잠금: 꺼짐 (켜기)")+'</button><p class="sub">꺼져 있으면 물이 이상하게 흘러도 알림만 보내요. 알림에서 \'안 써요\'를 누르면 잠그고 점검해요. 잠그고 점검하다 새는 게 확인되면 잠근 채로 둬요.</p>'
    +(!closed?'<button type="button" class="btn" id="l2Test">지금 점검 (잠그고 3분 압력 확인)</button>':'')
    +'<button type="button" class="btn ghost" id="l2Fx">수전 등록</button>'
    +(held?'<button type="button" class="btn hot" id="l2Book">출동 접수하기</button>':'')
@@ -1153,6 +1154,7 @@ function leakDev2(H){var c=H.leak,x=lkState(H),st=LK.st[c]||{},A=LK.al[c]||[],he
    +'<p class="sub">장치 코드 '+esc(lkPretty(c))+'</p><button type="button" class="lnk" id="lkUn">이 집에서 연결 끊기</button>');
   var done=function(m){toast(m);setTimeout(function(){leakSync().then(function(){if(document.getElementById("sh"))leakDev2(H);});},6000);};
   var o=$("#l2Open");if(o)o.onclick=function(){this.disabled=true;lkCmd(c,{open:lkNow()}).then(function(){done("밸브를 여는 중이에요 (5초쯤)");}).catch(function(){toast("인터넷을 확인해 주세요");});};
+  $("#l2Auto").onclick=function(){var v=!st.autoLock;if(v&&!confirm("집을 비웠거나 배관이 터진 것 같을 때, 대답을 기다리지 않고 장치가 밸브를 잠가요. 켤까요?"))return;lkCmd(c,{autoLock:v}).then(function(){st.autoLock=v;done(v?"자동 잠금을 켰어요":"자동 잠금을 껐어요 (알림만 보내요)");});};
   $("#l2Away").onclick=function(){lkCmd(c,{away:!st.away}).then(function(){st.away=!st.away;done(st.away?"집 비움을 켰어요":"집 비움을 껐어요");});};
   $("#l2Tr").onclick=function(){var v=st.trickle?0:+(prompt("틀어 둔 물이 1분에 몇 L쯤인가요? (모르면 0.5)","0.5")||0);if(!st.trickle&&!(v>0))return;lkCmd(c,{trickle:v}).then(function(){st.trickle=v>0;done(v>0?"물 틀어둠을 켰어요":"물 틀어둠을 껐어요");});};
   var tb=$("#l2Test");if(tb)tb.onclick=function(){lkCmd(c,{test:lkNow()}).then(function(){done("물을 쓰지 않으면 잠그고 3분 확인해요. 수도를 틀면 바로 열려요");});};

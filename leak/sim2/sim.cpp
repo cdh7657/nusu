@@ -18,6 +18,8 @@ struct Env {
   double tcFixed = NAN;     // 냉수 배관 온도 고정(저온 시험)
   bool trickle = false; double trickleQ = 0.5, trickleStopAt = -1;  // 물 틀어둠, 이 시각에 흐름이 멈춤(결빙 가정)
 } E;
+bool AUTOLOCK = false;
+double RESPOND = -1;     // 첫 알림 뒤 이 분이 지나면 고객이 '안 써요(잠그기)'를 누름. -1이면 응답 없음   // 고객이 '이상 때 자동 잠금'을 켰는지 (기본 끔)
 struct Therm { double tc = 15, th = 60, lastUseEnd = -1e9; bool hotUse = false; } TH;
 
 struct Use { double tStart; double dur; double q; double rampMs; };  // 초, 초, L/분, 열림 시간(ms)
@@ -36,11 +38,11 @@ struct Result { int alerts[AL_COUNT] = {0}; double first[AL_COUNT]; int closes =
 Result run(const char* name, std::vector<Use> uses, double leakStart, double leakQ, double hours, bool away = false,
            double burstAt = -1, double burstQ = 0, bool quiet = false) {
   TH = Therm(); if (!std::isnan(E.tcFixed)) TH.tc = E.tcFixed;
-  House h; Core core; SigDetector sd; std::mt19937 rng(3); std::normal_distribution<double> n(0, 0.003);
+  House h; Core core; core.c.autoLock = AUTOLOCK; SigDetector sd; std::mt19937 rng(3); std::normal_distribution<double> n(0, 0.003);
   Result r; for (int i = 0; i < AL_COUNT; i++) r.first[i] = -1;
   const uint32_t T0 = 1767000000; // 임의 시작 시각(자정 기준 가정)
   double accP = 0; int accN = 0; double qSec = 0; int qN = 0;
-  double prevTap = 0;
+  double prevTap = 0; double firstAl = -1; bool responded = false;
   for (long ms = 0; ms < (long)(hours * 3600000); ms++) {
     double ts = ms / 1000.0;
     // 수전 요구 유량(밸브 열려 있다고 볼 때)
@@ -96,7 +98,9 @@ Result run(const char* name, std::vector<Use> uses, double leakStart, double lea
       in.q = (float)(qSec / qN + std::normal_distribution<double>(0, 0.01)(rng)); if (in.q < 0) in.q = 0;
       in.p = (float)(accP / accN); in.away = away; in.trickle = E.trickle; in.trickleLpm = E.trickle ? (float)E.trickleQ : 0;
       if (E.on && E.sensors) { in.tc = (float)TH.tc; in.th = E.hotSensor ? (float)TH.th : NAN; } in.cmdOpen = false; in.cmdTest = false; in.ack = false; in.cmdClose = false;
+      if (RESPOND >= 0 && firstAl >= 0 && !responded && ts >= firstAl + RESPOND * 60) { in.cmdClose = true; responded = true; }
       Out o = core.step(in, sd.out, sd.nout); sd.nout = 0;
+      if (o.na && firstAl < 0 && (leakStart >= 0 || burstAt >= 0)) firstAl = ts;
       if (o.act == ACT_CLOSE) { h.valve = false; r.closes++; }
       if (o.act == ACT_OPEN) { h.valve = true; r.opens++; }
       for (int i = 0; i < o.na; i++) { r.alerts[o.alerts[i]]++; if (r.first[o.alerts[i]] < 0) r.first[o.alerts[i]] = ts; }
@@ -139,6 +143,7 @@ std::vector<Use> day(int days) {
 
 int main() {
   auto d2 = day(2);
+  printf("== 기본: 열린 상태 이상 신호는 알림만(자동 잠금 끔). 잠그고 시험하다 누수면 잠금 유지 ==\n");
   printf("== 모형 가정: 공급압 3.5bar, 열린 상태 손실 0.003·q², 닫힌 배관 탄성 0.1L/bar, 수전 열림 0.2~0.5초 ==\n");
   run("정상 생활 2일", d2, -1, 0, 48);
   run("누수 분당 1L (낮 14:00 시작)", d2, 14 * 3600, 1.0, 48);
@@ -176,6 +181,23 @@ int main() {
   run("물 틀어둠 0.5L/분 · 새벽 3시에 흐름 멈춤", {}, -1, 0, 6);
   E = Env(); E.on = true; E.trickle = true;
   run("물 틀어둠 0.5L/분 · 계속 흐름(정상)", {}, -1, 0, 6);
+  printf("\n== 자동 잠금 끔 · 고객이 첫 알림 뒤 N분에 '안 써요(잠그기)'를 누른 경우 ==\n");
+  E = Env();
+  for (double rm : {5.0, 15.0, 30.0}) {
+    RESPOND = rm; char nm[96];
+    snprintf(nm, sizeof nm, "[%2.0f분 뒤 응답] 누수 분당 1L (낮 14:00)", rm); run(nm, d2, 14 * 3600, 1.0, 48);
+    snprintf(nm, sizeof nm, "[%2.0f분 뒤 응답] 배관 터짐 분당 20L (낮 15:00)", rm); run(nm, d2, -1, 0, 30, false, 15 * 3600, 20);
+    snprintf(nm, sizeof nm, "[%2.0f분 뒤 응답] 배관 터짐 분당 20L (새벽 03:00)", rm); run(nm, d2, -1, 0, 30, false, 27 * 3600, 20);
+  }
+  RESPOND = -1;
+  printf("\n== 고객이 '이상 때 자동 잠금'을 켠 경우 (비교) ==\n");
+  E = Env(); AUTOLOCK = true;
+  run("[자동 잠금 켬] 누수 분당 1L (낮 14:00 시작)", d2, 14 * 3600, 1.0, 48);
+  run("[자동 잠금 켬] 배관 터짐 분당 20L (낮 15:00)", d2, -1, 0, 30, false, 15 * 3600, 20);
+  run("[자동 잠금 켬] 배관 터짐 분당 20L (새벽 03:00)", d2, -1, 0, 30, false, 27 * 3600, 20);
+  run("[자동 잠금 켬] 집 비움, 누수 분당 1L (10:00 시작)", {}, 10 * 3600, 1.0, 24, true);
+  AUTOLOCK = false;
+  E = Env(); E.on = true;
   // 배관이 단단하거나 온수통이 커서 온도 영향이 큰 집(계수 4~5배 가정)
   E = Env(); E.on = true; E.sensors = false; E.kc = 0.15; E.kh = 0.30;
   run("온도 영향 큰 집 · 겨울 4일 · 온도센서 없음", d4, -1, 0, 96);

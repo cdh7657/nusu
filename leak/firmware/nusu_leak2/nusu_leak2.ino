@@ -344,7 +344,7 @@ void sendStatus(uint32_t t) {
              ",\"away\":" + (C.away ? "true" : "false") + ",\"trickle\":" + (C.trickle ? "true" : "false") +
              ",\"rssi\":" + WiFi.RSSI() + ",\"fw\":\"" FW_VER "\",\"kind\":\"v2\"" +
              ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"tN\":" + tCount +
-             ",\"lastUse\":" + core.lastFlow + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn + "}";
+             ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn + "}";
   db("PUT", "/leak/" + code + "/st", b);
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
@@ -391,12 +391,13 @@ void pullCfg() {
   }
 }
 
-// 명령: { open: 시각, close: 시각, test: 시각, ack: 시각, away: true/false, trickle: L/분(0=끔), learn: {until, name} }
+// 명령: { open: 시각, close: 시각, test: 시각, ack: 시각, away: true/false, trickle: L/분(0=끔), autoLock: true/false, learn: {until, name} }
 bool cmdFirst = true;
 void pullCmd() {
   String js; if (db("GET", "/leak/" + code + "/cmd", "", &js) != 200 || js == "null") { cmdFirst = false; return; }
   C.openReq = jnum(js, "open", 0); C.testReq = jnum(js, "test", 0); C.ackReq = jnum(js, "ack", 0); C.closeReq = jnum(js, "close", 0);
   C.away = jnum(js, "away", 0) != 0;
+  core.c.autoLock = jnum(js, "autoLock", core.c.autoLock) != 0;   // 고객앱 "이상 때 자동 잠금" (기본 끔)
   float tl = jnum(js, "trickle", 0); C.trickle = tl > 0; C.trickleLpm = tl;
   C.learnUntil = jnum(js, "until", 0); C.learnName = jstr(js, "name");
   if (cmdFirst) { cmdFirst = false; doneOpen = C.openReq; doneTest = C.testReq; doneAck = C.ackReq; doneClose = C.closeReq; }  // 켜기 전 명령은 무시

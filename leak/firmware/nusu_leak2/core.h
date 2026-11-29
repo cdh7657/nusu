@@ -12,6 +12,8 @@
 //    (누수는 압력을 내리기만 하므로, 오르는 구간에서 배우면 누수가 계수에 섞여 들어가지 않는다)
 // 4) 동파 위험 신호(보조 기능, 알림만): 배관 저온, 틀어 둔 물이 멈춤, 잠긴 동안 온도로 설명 안 되는 압력 상승
 //    → 날씨와 합쳐서 최종 문구는 서버가 정한다. 계량기함·땅속 구간은 못 본다
+// 5) 밸브 원칙(2026-11-29 정정): 열린 상태의 이상 신호는 알림만. 고객이 잠그기를 누르거나 자동 잠금을 켰을 때만 잠근다.
+//    잠그고 시험하다 누수로 판정되면 그대로 잠금 유지(이미 잠긴 상태라 새 동작이 아님)
 // 모든 기준값은 Cfg 로 바꿀 수 있고, 서버 /leak/{코드}/cfg 로 내려받는다. 기준값은 시험 전 초기값이다.
 #pragma once
 #include <math.h>
@@ -109,7 +111,10 @@ struct Cfg {
   uint32_t overrideSec = 7200;// 고객이 연 뒤 자동 잠금 안 하는 시간
   float mnfLpm = 0.05f;       // 새벽 최소유량 기준
   uint8_t nightFrom = 0, nightTo = 6; // 취침 시간대(시)
-  bool autoProtect = true;    // 누수 판정 시 밸브를 잠가 둘지
+  bool autoProtect = true;    // 잠그고 시험하다 누수로 판정되면 잠금 유지(기본). false면 다시 엶
+  bool autoLock = false;      // 열린 상태 이상 신호(큰 흐름·파손·집 비움 중 사용·응답 없음)에 장치가 스스로 잠글지.
+                              // 기본은 끔: 알림만 보내고, 고객이 앱에서 "안 써요(잠그기)"를 누르거나 이 설정을 켰을 때만 잠금
+  uint32_t reBurstSec = 600, reFlowSec = 1800; // 자동 잠금이 꺼져 있으면, 고객이 답할 때까지 큰 흐름은 10분·그 밖 흐름은 30분마다 다시 알림
   uint32_t burstAckSec = 600;  // 낮에 큰 흐름 확인 질문 뒤 응답 없으면 잠그기까지(초)
   float bigLpm = 12.0f;       // 설명 안 되는 흐름이 이만큼 크면 확인 기다리지 않고 잠금
   uint32_t ackWaitDay = 1800, ackWaitNight = 600; // 확인 질문 뒤 응답 없으면 잠그기까지(초)
@@ -289,34 +294,35 @@ struct Core {
         // 큰 흐름
         if (qEff >= c.burstLpm) { if (!burstSince) burstSince = t; } else burstSince = 0;
         // 계단형 파형 = 바로 잠금. 큰 흐름이 이어지면 낮엔 확인 질문 뒤, 밤·집 비움엔 바로 잠금
-        if (stepSig && fire(o, AL_BURST, t) && c.autoProtect && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; }
+        uint32_t rB = c.autoLock ? 3600 : c.reBurstSec, rF = c.autoLock ? 3600 : c.reFlowSec;
+        if (stepSig && fire(o, AL_BURST, t, rB) && c.autoLock && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; }
         if (burstSince && t - burstSince >= c.burstSec && !acked) {
-          bool f = fire(o, AL_BURST, t, 3600);
+          bool f = fire(o, AL_BURST, t, rB);
           if (f && !askT) askT = t;
           bool now2 = night || in.away || (askT && t - askT >= c.burstAckSec);
-          if (now2 && c.autoProtect && st != ST_OVERRIDE) { fire(o, AL_PROTECT, t, 600); doClose(o, t, in.p); go(ST_LEAK_HELD, t); askT = 0; return o; }
+          if (now2 && c.autoLock && st != ST_OVERRIDE) { fire(o, AL_PROTECT, t, 600); doClose(o, t, in.p); go(ST_LEAK_HELD, t); askT = 0; return o; }
         }
         // 집 비움 중 사용
         if (in.away && awayVol >= c.awayL) {
-          if (fire(o, AL_AWAY_USE, t)) { if (c.autoProtect && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; } }
+          if (fire(o, AL_AWAY_USE, t)) { if (c.autoLock && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; } }
         }
         if (flowing) {
           uint32_t dur = t - flowStart;
           // 열림 파형 없이 시작된 흐름
           if (!startHadSig && dur >= c.unexplSec) {
-            bool f = fire(o, AL_UNEXPLAINED, t, 3600);
+            bool f = fire(o, AL_UNEXPLAINED, t, rF);
             if (f && !askT) askT = t;
-            if (f && (in.away || qEff >= c.bigLpm) && c.autoProtect && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; }
+            if (f && (in.away || qEff >= c.bigLpm) && c.autoLock && st != ST_OVERRIDE) { doClose(o, t, in.p); go(ST_LEAK_HELD, t); return o; }
           }
           // 닫힘 파형 뒤 남은 작은 흐름
           if (lastCloseSig > lastOpenSig && lastCloseSig >= flowStart && qEff < c.residualMax) {
             if (!residSince) residSince = lastCloseSig;
-            if (t - residSince >= c.residualSec && fire(o, AL_RESIDUAL, t, 3600) && !askT) askT = t;
+            if (t - residSince >= c.residualSec && fire(o, AL_RESIDUAL, t, rF) && !askT) askT = t;
           } else residSince = 0;
           // 장시간 흐름
-          if (dur >= (night ? c.contNight : c.contDay) && fire(o, AL_CONTINUOUS, t, 3600) && !askT) askT = t;
+          if (dur >= (night ? c.contNight : c.contDay) && fire(o, AL_CONTINUOUS, t, rF) && !askT) askT = t;
           // 확인 질문에 응답이 없으면 잠금
-          if (askT && !acked && t - askT >= (night ? c.ackWaitNight : c.ackWaitDay) && c.autoProtect && st != ST_OVERRIDE) {
+          if (askT && !acked && t - askT >= (night ? c.ackWaitNight : c.ackWaitDay) && c.autoLock && st != ST_OVERRIDE) {
             fire(o, AL_PROTECT, t, 600); doClose(o, t, in.p); go(ST_LEAK_HELD, t); askT = 0; return o;
           }
         }
