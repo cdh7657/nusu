@@ -1,5 +1,5 @@
 /*
-  누수감지기 펌웨어 LK-2.0  (ESP32-S3, 보일러실 인입부 설치형)
+  누수감지기 펌웨어 LK-2.1  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
   ------------------------------------------------------------
   배관 순서: [메인밸브]→[스트레이너]→[래칭 솔레노이드 밸브]→[초음파 유량계 DN15]→[압력센서]→ 집 안 분기
             ※ 보일러 보충수 배관은 밸브 "앞"에서 따로 뺀다 (밸브가 잠겨도 보일러는 물을 받아야 동파가 안 남)
@@ -11,6 +11,11 @@
    4) 1시간마다 기록(사용량·최대 유량·최저 압력·잠금 시간) → 서버가 주 1회 보고서
    5) 고객앱 명령: 열기 / 쓰는 중이에요 / 집 비움 / 물 틀어둠 / 지금 점검 / 수전 등록
    6) 와이파이 설정은 v1과 같음(BOOT 5초 → DAEWON-LEAK-XXXX)
+   7) LK-2.1: 배관 온도(DS18B20 냉수·온수) → 잠긴 동안 온도 보정, 동파 위험 신호(저온·틀어둔 물 멈춤·압력 상승, 알림만)
+   8) LK-2.1: 플로우시스템 연구용 이벤트 파형 저장
+        - 밸브 잠금/열림 순간: 4,000회/초 원시 압력 2초(앞 0.25초 + 뒤 1.75초) → 배관 반사파 자료
+        - 수전 열림/닫힘·계단형 파형: 1,000회/초 3초(앞 0.5초 + 뒤 2.5초) → 수전 파형 자료
+        → /leak/{코드}/wf/{시각_종류} 에 올림. 하루 개수 제한(cfg wfValveDay·wfSigDay), 0이면 끔
 
   상태: 문법 확인과 모의 시험(leak/sim2)만 함. 실제 부품으로 시험하지 않음.
         ADS131M04 레지스터 값, 유량계 Modbus 레지스터는 부품 받은 뒤 데이터시트로 확인할 것.
@@ -22,6 +27,10 @@
    밸브 H브리지(DRV8871) IN1 4, IN2 5   ※ 래칭 밸브: 펄스로만 움직이고 전기 끊겨도 그 자리에 있음
    정전 감지  5V 입력 분압 → GPIO 6 (ADC)   슈퍼캡(5.5V 1F)으로 정전 순간 "열림" 펄스 한 번
    LED 48(보드 RGB 대신 일반 LED 쓰면 바꿀 것)  버튼 0(BOOT)
+   온도센서 DS18B20 ×2 (방수 프로브)  DQ → GPIO 15 (4.7kΩ 풀업 3.3V), 한 선에 둘 다 연결
+              ① 냉수: 밸브 뒤 배관 표면 ② 온수: 온수기(온수통) 나가는 배관 표면 — 둘 다 배관에 밀착하고 보온재로 감쌈
+              어느 쪽이 냉수인지는 설치 때 관리화면에서 확인(손으로 쥐어 온도가 오르는 쪽), 바뀌었으면 cfg tSwap=1
+   라이브러리: OneWire, DallasTemperature (아두이노 라이브러리 관리자)
 */
 #include <WiFi.h>
 #include <WebServer.h>
@@ -31,9 +40,12 @@
 #include <WiFiClientSecure.h>
 #include <SPI.h>
 #include <time.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include "mbedtls/base64.h"
 #include "core.h"
 
-#define FW_VER "LK-2.0"
+#define FW_VER "LK-2.1"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -42,6 +54,7 @@ static const int PIN_SCLK = 12, PIN_MOSI = 11, PIN_MISO = 13, PIN_CS = 10, PIN_D
 static const int PIN_RX = 18, PIN_TX = 17, PIN_DE = 16;
 static const int PIN_V1 = 4, PIN_V2 = 5, PIN_VIN = 6;
 static const int PIN_LED = 2, PIN_BTN = 0;
+static const int PIN_TEMP = 15;
 
 // ---- 보정값 (서버 cfg 로 바꿀 수 있음) ----
 static float P_GAIN = 0.0f;     // bar / ADC 코드  (설치 때 0bar·기준압 두 점으로 맞춤, 0이면 아래 기본식)
@@ -55,6 +68,8 @@ static float MB_SCALE = 0.001f;
 static float MB_UNIT = 1.0f / 60.0f * 1000.0f;  // 유량계 단위 → L/분 (m³/h → ×1000/60)
 static uint32_t MB_BAUD = 9600;
 static uint16_t VALVE_PULSE_MS = 60;
+static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
+static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
 
 Preferences nv;
 WebServer web(80);
@@ -65,7 +80,7 @@ SigDetector sd;
 String code, wSsid, wPass;
 bool portal = false; uint32_t portalUntil = 0;
 
-// ---------------- 압력 1kHz (ADS131M04) ----------------
+// ---------------- 압력 4,000회/초 (ADS131M04) → 판정은 4개 평균 1,000회/초 ----------------
 SPIClass spiAdc(FSPI);
 volatile float pFast = 0;            // 최근 압력(bar)
 volatile double pAcc = 0; volatile uint32_t pAccN = 0;
@@ -75,6 +90,10 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t adcTask = nullptr;
 Sig sigQ[8]; volatile int sigN = 0;   // 압력 작업 → loop 로 넘기는 파형
 volatile bool adcOk = false;
+// 원시 압력 링버퍼: 4,000회/초 × 5초. 값 = bar × 2000 (0.5mbar 단위, ±16bar)
+static const int RING = 20000;
+int16_t ring[RING]; volatile uint32_t ringN = 0;   // 지금까지 쓴 개수
+static const int FS_RAW = 4000;
 
 uint16_t adcXfer16(uint16_t cmd) {  // 24비트 워드 6개 프레임: 첫 워드에 명령, 응답은 다음 프레임 첫 워드
   digitalWrite(PIN_CS, LOW);
@@ -110,12 +129,16 @@ float codeToBar(int32_t c) {
 void IRAM_ATTR onDrdy() { BaseType_t w = pdFALSE; if (adcTask) vTaskNotifyGiveFromISR(adcTask, &w); if (w) portYIELD_FROM_ISR(); }
 
 void adcLoop(void*) {
-  uint32_t n = 0; float dec = 0; int decN = 0;
+  uint32_t n = 0; float dec = 0; int decN = 0; float a4 = 0; int n4 = 0;
   for (;;) {
     if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20))) { adcOk = false; continue; }
     int32_t c = adcReadCh0();
-    float p = codeToBar(c);
+    float p4 = codeToBar(c);
     adcOk = true;
+    float q = p4 * 2000.0f; if (q > 32767) q = 32767; if (q < -32768) q = -32768;
+    ring[ringN % RING] = (int16_t)lrintf(q); ringN = ringN + 1;
+    a4 += p4; if (++n4 < 4) continue;      // 4개 평균 → 1,000회/초
+    float p = a4 / 4; a4 = 0; n4 = 0;
     portENTER_CRITICAL(&mux); pFast = p; pAcc += p; pAccN++; portEXIT_CRITICAL(&mux);
     sd.feed(millis(), p);           // 파형 찾기
     if (sd.nout) {                  // 찾은 파형을 loop 쪽 대기열로 옮김
@@ -134,8 +157,9 @@ void adcBegin() {
   pinMode(PIN_SYNC, OUTPUT); digitalWrite(PIN_SYNC, LOW); delay(2); digitalWrite(PIN_SYNC, HIGH); delay(5);  // 리셋
   spiAdc.begin(PIN_SCLK, PIN_MISO, PIN_MOSI, PIN_CS);
   spiAdc.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE1));
-  // CLOCK(0x03): CH0만 켬, OSR 4096(→ 8.192MHz에서 1,000회/초), 고분해능 모드  ※ 데이터시트로 확인
-  adcWreg(0x03, (0x1 << 8) | (5 << 2) | 0x2);
+  // CLOCK(0x03): CH0만 켬, OSR 1024(→ 8.192MHz에서 4,000회/초), 고분해능 모드  ※ 데이터시트로 확인
+  //   (LK-2.0은 OSR 4096·1,000회/초. 반사파 자료 때문에 올림. 잡음은 4개 평균으로 판정 쪽은 같게 유지)
+  adcWreg(0x03, (0x1 << 8) | (3 << 2) | 0x2);
   // GAIN1(0x04): CH0 이득 1
   adcWreg(0x04, 0x0000);
   pinMode(PIN_DRDY, INPUT_PULLUP);
@@ -145,7 +169,7 @@ void adcBegin() {
 
 float takeP() {  // 1초 평균
   portENTER_CRITICAL(&mux); double a = pAcc; uint32_t n = pAccN; pAcc = 0; pAccN = 0; portEXIT_CRITICAL(&mux);
-  return (n > 200 && adcOk) ? (float)(a / n) : -1;
+  return (n > 200 && adcOk) ? (float)(a / n) : -1;   // n은 1,000회/초 기준 개수
 }
 
 // ---------------- 유량계 (RS485 Modbus RTU, 기능코드 03) ----------------
@@ -173,7 +197,10 @@ float readFlow() {  // L/분, 실패 -1
 
 // ---------------- 밸브 ----------------
 bool valveIsOpen = true;
+uint32_t nowEpoch();
+void capRequest(const char*, uint32_t, uint16_t, uint16_t, uint8_t, uint32_t, bool);
 void valvePulse(bool open) {
+  capRequest(open ? "valve_open" : "valve_close", ringN, FS_RAW / 4, FS_RAW * 7 / 4, 1, nowEpoch(), true);  // 앞 0.25초 + 뒤 1.75초
   digitalWrite(PIN_V1, open ? HIGH : LOW); digitalWrite(PIN_V2, open ? LOW : HIGH);
   delay(VALVE_PULSE_MS);
   digitalWrite(PIN_V1, LOW); digitalWrite(PIN_V2, LOW);
@@ -181,6 +208,77 @@ void valvePulse(bool open) {
   nv.putBool("vopen", open);
 }
 float readVin() { uint32_t mv = 0; for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_VIN); return mv / 8.0f / 1000.0f * 2.0f; }
+
+// ---------------- 배관 온도 (DS18B20 ×2) ----------------
+OneWire ow(PIN_TEMP);
+DallasTemperature ds(&ow);
+DeviceAddress tAddr[2]; int tCount = 0;
+float tcNow = NAN, thNow = NAN; uint32_t tReqMs = 0; bool tPending = false;
+void tempBegin() {
+  ds.begin(); ds.setResolution(12); ds.setWaitForConversion(false);
+  tCount = 0;
+  for (int i = 0; i < ds.getDeviceCount() && tCount < 2; i++) if (ds.getAddress(tAddr[tCount], i)) tCount++;
+  Serial.printf("온도센서 %d개\n", tCount);
+}
+void tempTick(uint32_t ms) {   // 2초마다 변환 요청, 0.8초 뒤 읽기 (판정을 막지 않음)
+  if (!tCount) return;
+  if (!tPending && ms - tReqMs >= 2000) { ds.requestTemperatures(); tReqMs = ms; tPending = true; return; }
+  if (tPending && ms - tReqMs >= 800) {
+    tPending = false;
+    float v[2] = {NAN, NAN};
+    for (int i = 0; i < tCount; i++) { float x = ds.getTempC(tAddr[i]); v[i] = (x <= -100 || x >= 84.9f) ? NAN : x; }  // -127: 끊김, 85: 변환 전 값
+    int ic = T_SWAP ? 1 : 0, ih = 1 - ic;
+    tcNow = v[ic]; thNow = tCount > 1 ? v[ih] : NAN;
+  }
+}
+
+// ---------------- 이벤트 파형 저장 (플로우시스템 연구용) ----------------
+struct Cap { bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0; float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true; };
+Cap capQ[3];
+int wfDay = -1, wfValveN = 0, wfSigN = 0;
+void capRequest(const char* kind, uint32_t trigN, uint16_t pre, uint16_t post, uint8_t dec, uint32_t t, bool isValve) {
+  if (!t) return;
+  time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
+  if (lt.tm_yday != wfDay) { wfDay = lt.tm_yday; wfValveN = 0; wfSigN = 0; }
+  if (isValve ? (wfValveN >= WF_VALVE_DAY) : (wfSigN >= WF_SIG_DAY)) return;
+  for (auto& c : capQ) if (!c.on) {
+    c.on = true; c.trigN = trigN; c.pre = pre; c.post = post; c.dec = dec; strncpy(c.kind, kind, 13); c.kind[13] = 0;
+    c.t = t; c.tc = tcNow; c.th = thNow; c.st = core.st; c.vBefore = valveIsOpen;
+    if (isValve) wfValveN++; else wfSigN++;
+    return;
+  }
+}
+const char* stName(uint8_t s);
+int db(const char* method, const String& path, const String& body, String* out);
+String num(float v, int d);
+extern String code;
+void capService() {   // 뒤쪽 샘플이 다 모이면 꺼내서 올림 (한 번에 하나)
+  for (auto& c : capQ) {
+    if (!c.on) continue;
+    uint32_t endN = c.trigN + c.post;
+    if (ringN < endN) continue;
+    uint32_t startN = c.trigN >= c.pre ? c.trigN - c.pre : 0;
+    if (ringN - startN > (uint32_t)RING - 400) { c.on = false; continue; }  // 이미 덮어씀(통신이 오래 막힘)
+    int n = (endN - startN) / c.dec;
+    int16_t* buf = (int16_t*)malloc(n * 2); if (!buf) { c.on = false; continue; }
+    for (int i = 0; i < n; i++) {
+      int32_t a = 0; for (int k = 0; k < c.dec; k++) a += ring[(startN + i * c.dec + k) % RING];
+      buf[i] = (int16_t)(a / c.dec);
+    }
+    size_t olen = 0; mbedtls_base64_encode(nullptr, 0, &olen, (const uint8_t*)buf, n * 2);
+    char* b64 = (char*)malloc(olen + 1);
+    if (b64 && mbedtls_base64_encode((uint8_t*)b64, olen + 1, &olen, (const uint8_t*)buf, n * 2) == 0) {
+      b64[olen] = 0;
+      String b = String("{\"t\":") + c.t + ",\"kind\":\"" + c.kind + "\",\"fs\":" + (FS_RAW / c.dec) + ",\"pre\":" + (c.pre / c.dec) +
+                 ",\"n\":" + n + ",\"scale\":0.0005,\"tc\":" + num(c.tc, 2) + ",\"th\":" + num(c.th, 2) + ",\"st\":\"" + stName(c.st) +
+                 "\",\"valveBefore\":\"" + (c.vBefore ? "open" : "closed") + "\",\"fw\":\"" FW_VER "\",\"d\":\"" + b64 + "\"}";
+      int r = db("PUT", "/leak/" + code + "/wf/" + String(c.t) + "_" + c.kind, b, nullptr);
+      Serial.printf("[파형] %s %d개 → %d\n", c.kind, n, r);
+    }
+    free(b64); free(buf); c.on = false;
+    return;
+  }
+}
 
 // ---------------- 공통 ----------------
 uint32_t nowEpoch() { time_t t = time(nullptr); return t > 1700000000 ? (uint32_t)t : 0; }
@@ -219,7 +317,12 @@ uint32_t doneOpen = 0, doneTest = 0, doneAck = 0, doneClose = 0;
 float qNow = 0, pNow = 0;
 
 // 1시간 기록
-struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999; uint32_t closedSec = 0, n = 0; uint16_t opens = 0, sigs = 0; } H;
+struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99; uint32_t closedSec = 0, n = 0; uint16_t opens = 0, sigs = 0; } H;
+
+// 배운 온도 계수는 껐다 켜도 남게 저장
+struct KSave { float k1, k2; int32_t kn; double aa, ab, bb, ap, bp; };
+void kSave() { KSave k = {core.k1, core.k2, core.kn, core.sAA, core.sAB, core.sBB, core.sAP, core.sBP}; nv.putBytes("kl", &k, sizeof(k)); }
+void kLoad() { KSave k; if (nv.getBytes("kl", &k, sizeof(k)) == sizeof(k)) { core.k1 = k.k1; core.k2 = k.k2; core.kn = k.kn; core.sAA = k.aa; core.sAB = k.ab; core.sBB = k.bb; core.sAP = k.ap; core.sBP = k.bp; } }
 
 const char* stName(uint8_t s) { static const char* N[] = {"open", "hold", "closed_ok", "leak_held", "override"}; return s < 5 ? N[s] : "?"; }
 
@@ -229,7 +332,8 @@ void sendAlert(uint8_t a, uint32_t t, float info) {
   s += "]";
   String b = String("{\"type\":\"") + ALERT_NAME[a] + "\",\"t\":" + t + ",\"p\":" + num(pNow) + ",\"q\":" + num(qNow) +
              ",\"st\":\"" + stName(core.st) + "\",\"valve\":\"" + (valveIsOpen ? "open" : "closed") + "\",\"info\":" + num(info, 3) +
-             ",\"away\":" + (C.away ? "true" : "false") + ",\"wave\":" + s + "}";
+             ",\"away\":" + (C.away ? "true" : "false") + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) +
+             ((a == AL_PRESS_RISE || a == AL_TEMP_UNSURE) ? ",\"adm\":true" : "") + ",\"wave\":" + s + "}";
   int r = db("POST", "/leak/" + code + "/alerts", b);
   Serial.printf("[알림] %s → %d\n", ALERT_NAME[a], r);
 }
@@ -238,7 +342,9 @@ void sendStatus(uint32_t t) {
   String b = String("{\"t\":") + t + ",\"p\":" + num(pNow) + ",\"q\":" + num(qNow) + ",\"st\":\"" + stName(core.st) +
              "\",\"valve\":\"" + (valveIsOpen ? "open" : "closed") + "\",\"lastTest\":" + core.lastTestPass +
              ",\"away\":" + (C.away ? "true" : "false") + ",\"trickle\":" + (C.trickle ? "true" : "false") +
-             ",\"rssi\":" + WiFi.RSSI() + ",\"fw\":\"" FW_VER "\",\"kind\":\"v2\"}";
+             ",\"rssi\":" + WiFi.RSSI() + ",\"fw\":\"" FW_VER "\",\"kind\":\"v2\"" +
+             ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"tN\":" + tCount +
+             ",\"lastUse\":" + core.lastFlow + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn + "}";
   db("PUT", "/leak/" + code + "/st", b);
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
@@ -247,7 +353,9 @@ void sendHour() {
   if (!H.n) return;
   String b = String("{\"vol\":") + num(H.vol, 1) + ",\"qMax\":" + num(H.qMax, 1) + ",\"pMin\":" + num(H.pMin) + ",\"pMax\":" + num(H.pMax) +
              ",\"closed\":" + H.closedSec + ",\"opens\":" + H.opens + ",\"sigs\":" + H.sigs +
-             (H.qMinNight < 999 ? String(",\"qNight\":") + num(H.qMinNight, 3) : String("")) + "}";
+             (H.qMinNight < 999 ? String(",\"qNight\":") + num(H.qMinNight, 3) : String("")) +
+             (H.tcMin < 99 ? String(",\"tcMin\":") + num(H.tcMin, 1) + ",\"tcMax\":" + num(H.tcMax, 1) : String("")) +
+             (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) : String("")) + "}";
   db("PUT", "/leak/" + code + "/hist/" + String(H.key), b);
 }
 
@@ -269,6 +377,18 @@ void pullCfg() {
   P_GAIN = jnum(js, "pGain", P_GAIN); P_OFF = jnum(js, "pOff", P_OFF); P_MAX = jnum(js, "pmax", P_MAX);
   MB_ID = jnum(js, "mbId", MB_ID); MB_REG = jnum(js, "mbReg", MB_REG); MB_FMT = jnum(js, "mbFmt", MB_FMT);
   MB_SCALE = jnum(js, "mbScale", MB_SCALE); MB_UNIT = jnum(js, "mbUnit", MB_UNIT);
+  // LK-2.1
+  c.kMax = jnum(js, "kMax", c.kMax); c.kMinWin = jnum(js, "kMinWin", c.kMinWin); c.tUnstable = jnum(js, "tUnstable", c.tUnstable);
+  c.unsureMax = jnum(js, "unsureMax", c.unsureMax);
+  c.coldC = jnum(js, "coldC", c.coldC); c.coldSec = jnum(js, "coldSec", c.coldSec);
+  c.trickleStopFrac = jnum(js, "trickleStopFrac", c.trickleStopFrac); c.trickleStopSec = jnum(js, "trickleStopSec", c.trickleStopSec);
+  c.riseFreeze = jnum(js, "riseFreeze", c.riseFreeze);
+  T_SWAP = jnum(js, "tSwap", T_SWAP) != 0;
+  WF_VALVE_DAY = jnum(js, "wfValveDay", WF_VALVE_DAY); WF_SIG_DAY = jnum(js, "wfSigDay", WF_SIG_DAY);
+  if (jnum(js, "kReset", 0) != 0 && core.kn) {  // 배관을 바꿨을 때 등: 관리화면에서 계수 다시 배우기
+    core.k1 = core.k2 = 0; core.kn = 0; core.sAA = core.sAB = core.sBB = core.sAP = core.sBP = 0; kSave();
+    db("PUT", "/leak/" + code + "/cfg/kReset", "0");
+  }
 }
 
 // 명령: { open: 시각, close: 시각, test: 시각, ack: 시각, away: true/false, trickle: L/분(0=끔), learn: {until, name} }
@@ -367,7 +487,9 @@ void setup() {
   if (held) { valvePulse(false); core.st = ST_LEAK_HELD; core.valveOpen = false; }
   else valvePulse(true);
 
+  kLoad();
   mb.begin(MB_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
+  tempBegin();
   adcBegin();
   if (!joinWifi(20000)) startPortal(10);
   configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
@@ -392,6 +514,9 @@ void loop() {
     if ((int32_t)(ms - portalUntil) > 0) { stopPortal(); if (!joinWifi(20000) && !wSsid.length()) startPortal(10); }
   }
 
+  tempTick(ms);
+  capService();
+
   // 1초마다 판정
   if (ms - lastSec >= 1000) {
     lastSec = ms;
@@ -400,12 +525,19 @@ void loop() {
     // 파형 기준은 밸브 상태에 따라 다름 (잠기면 배관이 단단해져 같은 수전도 압력 변화가 큼)
     sd.openThr = sd.closeThr = valveIsOpen ? core.c.openThrOpen : core.c.openThrClosed;
     Sig sigs[8]; int ns;
-    portENTER_CRITICAL(&mux); ns = sigN; memcpy(sigs, sigQ, sizeof(Sig) * ns); sigN = 0; portEXIT_CRITICAL(&mux);
+    portENTER_CRITICAL(&mux); ns = sigN; memcpy(sigs, sigQ, sizeof(Sig) * ns); sigN = 0; uint32_t rn = ringN; portEXIT_CRITICAL(&mux);
+    // 수전 파형 저장: 파형 시작 0.5초 전부터 2.5초 뒤까지, 1,000회/초로 줄여서
+    for (int i = 0; i < ns; i++) {
+      uint32_t back = (millis() - sigs[i].tMs) * (FS_RAW / 1000);
+      if (back < rn) capRequest(sigs[i].type == SIG_OPEN ? "open" : sigs[i].type == SIG_CLOSE ? "close" : "step",
+                                rn - back, FS_RAW / 2, FS_RAW * 5 / 2, 4, t, false);
+    }
     if (t) {
       time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
       Inputs in;
       in.t = t; in.hour = lt.tm_hour; in.q = qNow; in.p = pNow;
       in.away = C.away; in.trickle = C.trickle; in.trickleLpm = C.trickleLpm;
+      in.tc = tcNow; in.th = thNow;
       in.cmdOpen = C.openReq && C.openReq != doneOpen; if (in.cmdOpen) doneOpen = C.openReq;
       in.cmdTest = C.testReq && C.testReq != doneTest; if (in.cmdTest) doneTest = C.testReq;
       in.ack = C.ackReq && C.ackReq != doneAck; if (in.ack) doneAck = C.ackReq;
@@ -425,11 +557,13 @@ void loop() {
 
       // 1시간 기록 (키 = YYYYMMDDHH)
       uint32_t key = (lt.tm_year + 1900) * 1000000UL + (lt.tm_mon + 1) * 10000UL + lt.tm_mday * 100UL + lt.tm_hour;
-      if (H.key && key != H.key) { sendHour(); H = Hour(); }
+      if (H.key && key != H.key) { sendHour(); H = Hour(); kSave(); }
       H.key = key; H.n++; H.sigs += ns;
       if (qNow > 0) { H.vol += qNow / 60.0f; if (qNow > H.qMax) H.qMax = qNow; }
       if (pNow >= 0) { if (pNow < H.pMin) H.pMin = pNow; if (pNow > H.pMax) H.pMax = pNow; }
       if (!valveIsOpen) H.closedSec++;
+      if (!isnan(tcNow)) { if (tcNow < H.tcMin) H.tcMin = tcNow; if (tcNow > H.tcMax) H.tcMax = tcNow; }
+      if (!isnan(thNow) && thNow > H.thMax) H.thMax = thNow;
       if (valveIsOpen && lt.tm_hour >= 2 && lt.tm_hour < 5 && qNow >= 0 && qNow < H.qMinNight) H.qMinNight = qNow;
     }
   }

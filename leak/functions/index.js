@@ -5,6 +5,13 @@
   - leakOffline: 30분마다 장치 연결을 확인 → 90분 넘게 소식이 없으면 한 번 알림
   - leakWeekly : 매주 월요일 아침 9시, 지난 7일 물 사용 요약을 고객 폰으로 (사고는 그때그때 바로 알림)
   - leakAdmin  : 관리 화면(leak-admin.html)용 창구. 고객 목록은 DB에서 아무나 못 읽게 막고, 관리 키가 맞을 때만 이걸로 보여 줌
+  LK-2.1 추가
+  - leakFreeze : 11~3월 매시간, 설치 위치(배관 지도의 위도·경도) 날씨 예보(Open-Meteo, 키 없음)를 받아
+                 "앞으로 12시간 최저기온 ≤ 기준(기본 -8℃) + 6시간 넘게 물 안 씀 + 물 틀어둠 아님"이면 동파 주의 알림(12시간에 한 번)
+                 예보는 /leak/{코드}/wx 에 남겨 둠(잠금 중 압력 상승 알림을 관리자가 판단할 때 씀)
+  - leakWfIndex: 장치가 파형(/leak/{코드}/wf)을 올리면 목록(/leakWf/{코드})에 요약만 적음 (관리화면·정리용)
+  - leakWfClean: 매일 새벽, 30일 지난 파형 중 "보관" 표시 없는 것을 지움. 출동 결과를 기록하면 그 알림 앞뒤 파형은 보관
+  - press_rise(잠금 중 압력 상승)·temp_unsure(온도 때문에 판정 보류)는 관리자에게만 보냄
   배포: leak/설치안내.md 의 "알림 서버 올리기" 참고
 */
 const { onValueCreated } = require("firebase-functions/v2/database");
@@ -31,7 +38,14 @@ const W2 = {
   valve_fault: ["⚠️ 밸브가 제대로 안 열린 것 같아요", "물이 안 나오면 밸브 옆 손잡이로 직접 열고 접수해 주세요."],
   night_flow: ["💧 새벽에도 물이 조금씩 계속 흘러요 (3일째)", "미세누수일 수 있어요. 눌러서 확인해 주세요."],
   sensor: ["⚠️ 누수감지기 센서 이상", "유량계나 압력센서 연결을 점검해야 해요. 접수해 주세요."],
+  // LK-2.1 (동파 위험은 보조 기능: 알림만, 밸브는 안 움직임)
+  cold: ["🥶 보일러실 배관이 아주 차가워요", "보일러·난방이 꺼졌을 수 있어요. 확인해 주세요."],
+  trickle_stop: ["🥶 틀어 둔 물이 멈췄어요", "배관이 얼었을 수 있어요. 직접 잠그셨다면 앱에서 '물 틀어둠'을 꺼 주세요."],
+  freeze_risk: ["❄️ 오늘 밤 동파 주의", "물을 오래 안 쓰셨어요. 수도를 조금 틀어 두고 앱에서 '물 틀어둠'을 켜 주세요."],
+  press_rise: ["[관리자] 잠긴 동안 압력이 올라요", "온도로 설명되지 않는 상승. 바깥 노출 배관 결빙 또는 온수기 가열일 수 있음"],
+  temp_unsure: ["[관리자] 온도 변화로 점검 판정 보류", "잠금 점검 중 배관 온도가 크게 변해 다시 점검함. 반복되면 온도센서 위치·온수 센서 확인"],
 };
+const ADMIN_ONLY = { press_rise: 1, temp_unsure: 1 };
 function words(a, owner) {
   const house = owner.house || owner.name || "우리 집";
   const learn = a.learning ? "[학습 중·관리자만] " : "";
@@ -91,10 +105,15 @@ exports.leakAlert = onValueCreated(
     ]);
     const owner = ownerS.val() || {};
     const msg = words(a, owner);
+    if (a.type === "press_rise") {  // 관리자가 판단할 수 있게 바깥 기온을 붙임
+      const wx = (await db.ref(`leak/${dev}/wx`).get()).val();
+      if (wx && wx.now != null) msg.body += ` · 바깥 지금 ${wx.now}℃, 12시간 최저 ${wx.min12}℃`;
+    }
+    if (a.tc != null) msg.body += ` · 배관 ${a.tc}℃`;
     const tag = `leak-${dev}`;
     const custLink = `${APP}?go=leakalert&dev=${dev}&a=${aid}`;
     const admLink = `${APP}leak-admin.html?dev=${dev}`;
-    const n1 = a.learning ? 0 : await push(db.ref(`leak/${dev}/tokens`), tokS.val(), msg, custLink, tag);
+    const n1 = (a.learning || a.adm || ADMIN_ONLY[a.type]) ? 0 : await push(db.ref(`leak/${dev}/tokens`), tokS.val(), msg, custLink, tag);
     const n2 = await push(db.ref("leakAdmin/tokens"), admS.val(), {
       title: msg.title, body: `${owner.name || ""} ${owner.phone || ""} · ${msg.body}`.trim(),
     }, admLink, tag);
@@ -160,6 +179,77 @@ exports.leakWeekly = onSchedule(
   }
 );
 
+// ---------------- LK-2.1 동파 주의 (날씨 예보 + 물 안 쓴 시간) ----------------
+async function forecast(lat, lon) {
+  const u = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&forecast_days=2&timezone=Asia%2FSeoul&timeformat=unixtime`;
+  const r = await fetch(u); if (!r.ok) throw new Error("open-meteo " + r.status);
+  const j = await r.json(); const T = (j.hourly && j.hourly.time) || [], V = (j.hourly && j.hourly.temperature_2m) || [];
+  const now = Math.floor(Date.now() / 1000); let cur = null, min12 = null;
+  for (let i = 0; i < T.length; i++) {
+    if (T[i] <= now) cur = V[i];
+    if (T[i] > now - 3600 && T[i] <= now + 12 * 3600 && V[i] != null) min12 = min12 == null ? V[i] : Math.min(min12, V[i]);
+  }
+  return { now: cur, min12 };
+}
+exports.leakFreeze = onSchedule(
+  { schedule: "17 * * 1,2,3,11,12 *", region: REGION, timeZone: "Asia/Seoul" },
+  async () => {
+    const db = admin.database();
+    const idx = (await db.ref("leakIndex").get()).val() || {};
+    const now = Math.floor(Date.now() / 1000), cache = {};
+    for (const [dev, v] of Object.entries(idx)) {
+      const [mapS, stS, cfS] = await Promise.all([db.ref(`leak/${dev}/map/loc`).get(), db.ref(`leak/${dev}/st`).get(), db.ref(`leak/${dev}/cfg`).get()]);
+      const loc = mapS.val(), st = stS.val() || {}, cf = cfS.val() || {};
+      if (!loc || loc.lat == null || loc.lon == null || st.kind !== "v2") continue;
+      const key = (+loc.lat).toFixed(2) + "," + (+loc.lon).toFixed(2);   // 같은 동네는 한 번만 물음
+      try { cache[key] = cache[key] || await forecast((+loc.lat).toFixed(3), (+loc.lon).toFixed(3)); }
+      catch (e) { console.error("예보 실패", dev, e.message); continue; }
+      const wx = { ...cache[key], at: now };
+      await db.ref(`leak/${dev}/wx`).set(wx);
+      if (cf.freezeWarn === false) continue;
+      const warnC = typeof cf.freezeWarnC === "number" ? cf.freezeWarnC : -8;
+      const idleH = typeof cf.freezeIdleH === "number" ? cf.freezeIdleH : 6;
+      const idle = !st.lastUse || now - st.lastUse >= idleH * 3600;
+      const online = st.t && now - st.t < 90 * 60;
+      if (wx.min12 != null && wx.min12 <= warnC && idle && !st.trickle && online && (!v.frzAt || now - v.frzAt > 12 * 3600)) {
+        await db.ref(`leakIndex/${dev}/frzAt`).set(now);
+        await db.ref(`leak/${dev}/alerts`).push({ type: "freeze_risk", t: now, info: wx.min12, learning: false });
+      }
+    }
+  }
+);
+
+// ---------------- LK-2.1 파형 목록·정리 ----------------
+exports.leakWfIndex = onValueCreated(
+  { ref: "/leak/{dev}/wf/{key}", instance: INSTANCE, region: REGION },
+  async (ev) => {
+    const w = ev.data.val() || {};
+    await admin.database().ref(`leakWf/${ev.params.dev}/${ev.params.key}`).set({
+      t: w.t || 0, kind: w.kind || "", fs: w.fs || 0, n: w.n || 0, st: w.st || "", tc: w.tc == null ? null : w.tc, keep: false,
+    });
+  }
+);
+exports.leakWfClean = onSchedule(
+  { schedule: "40 4 * * *", region: REGION, timeZone: "Asia/Seoul" },
+  async () => {
+    const db = admin.database();
+    const all = (await db.ref("leakWf").get()).val() || {};
+    const old = Math.floor(Date.now() / 1000) - 30 * 86400;
+    for (const [dev, L] of Object.entries(all)) {
+      const up = {};
+      for (const [k, w] of Object.entries(L || {})) if (w && !w.keep && (w.t || 0) < old) { up[`leak/${dev}/wf/${k}`] = null; up[`leakWf/${dev}/${k}`] = null; }
+      if (Object.keys(up).length) await db.ref().update(up);
+    }
+  }
+);
+// 출동 결과를 기록하면 그 알림 48시간 전 ~ 2시간 뒤 파형은 지우지 않음 (정답이 붙은 자료)
+async function keepAround(db, dev, t) {
+  const L = (await db.ref(`leakWf/${dev}`).orderByChild("t").startAt(t - 48 * 3600).endAt(t + 2 * 3600).get()).val() || {};
+  const up = {}; for (const k of Object.keys(L)) up[`leakWf/${dev}/${k}/keep`] = true;
+  if (Object.keys(up).length) await db.ref().update(up);
+  return Object.keys(up).length;
+}
+
 // 관리 화면 창구: ?k=관리키&op=list | op=dev&dev=코드 | op=token(POST {token})
 exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.io"] }, async (req, res) => {
   const db = admin.database();
@@ -170,12 +260,54 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
   if (op === "dev") {
     const dev = String(req.query.dev || "").replace(/[^A-Z0-9]/g, "");
     if (dev.length !== 10) { res.status(400).json({ err: "dev" }); return; }
-    const [st, cfg, owner, al, hist] = await Promise.all([
+    const [st, cfg, owner, al, hist, map, truth, wx, wf] = await Promise.all([
       db.ref(`leak/${dev}/st`).get(), db.ref(`leak/${dev}/cfg`).get(), db.ref(`leak/${dev}/owner`).get(),
       db.ref(`leak/${dev}/alerts`).orderByKey().limitToLast(20).get(),
       db.ref(`leak/${dev}/hist`).orderByKey().limitToLast(48).get(),
+      db.ref(`leak/${dev}/map`).get(), db.ref(`leak/${dev}/truth`).get(), db.ref(`leak/${dev}/wx`).get(),
+      db.ref(`leakWf/${dev}`).orderByKey().limitToLast(40).get(),
     ]);
-    res.json({ st: st.val(), cfg: cfg.val(), owner: owner.val(), alerts: al.val(), hist: hist.val() }); return;
+    const A = al.val() || {}; for (const k of Object.keys(A)) if (A[k]) delete A[k].wave;  // 목록엔 파형 빼고
+    res.json({ st: st.val(), cfg: cfg.val(), owner: owner.val(), alerts: A, hist: hist.val(), map: map.val(), truth: truth.val(), wx: wx.val(), wf: wf.val() }); return;
+  }
+  if (op === "wf") {   // 파형 하나 받기(분석용): &dev=코드&key=시각_종류
+    const dev = String(req.query.dev || "").replace(/[^A-Z0-9]/g, ""), key = String(req.query.key || "").replace(/[^\w]/g, "");
+    if (dev.length !== 10 || !key) { res.status(400).json({ err: "wf" }); return; }
+    res.json((await db.ref(`leak/${dev}/wf/${key}`).get()).val()); return;
+  }
+  if (op === "truth" && req.method === "POST") {   // 출동 결과(정답): 알림 하나에 실제로 무엇이었는지
+    const dev = String(req.query.dev || "").replace(/[^A-Z0-9]/g, ""), b = req.body || {};
+    const aid = String(b.aid || "").replace(/[^\w-]/g, "");
+    const RES = ["leak", "noleak", "use", "fixture", "unknown"], PIPE = ["PE", "PB", "XL", "동관", "강관", "스텐", "기타", ""];
+    if (dev.length !== 10 || !aid || RES.indexOf(b.result) < 0) { res.status(400).json({ err: "truth" }); return; }
+    const a = (await db.ref(`leak/${dev}/alerts/${aid}`).get()).val();
+    if (!a) { res.status(404).json({ err: "alert" }); return; }
+    const s = (v, n) => String(v == null ? "" : v).slice(0, n);
+    const rec = {
+      aid, type: a.type || "", alertT: a.t || 0, result: b.result,
+      place: s(b.place, 40), where: s(b.where, 40), distM: typeof b.distM === "number" ? b.distM : null,
+      pipe: PIPE.indexOf(b.pipe) >= 0 ? b.pipe : "기타", lpm: typeof b.lpm === "number" ? b.lpm : null,
+      depth: s(b.depth, 20), memo: s(b.memo, 300), by: s(b.by, 20), at: Math.floor(Date.now() / 1000),
+    };
+    await db.ref(`leak/${dev}/truth/${aid}`).set(rec);
+    await db.ref(`leak/${dev}/alerts/${aid}/truth`).set(rec.result);
+    const kept = a.t ? await keepAround(db, dev, a.t) : 0;
+    res.json({ ok: true, kept }); return;
+  }
+  if (op === "map" && req.method === "POST") {   // 설치 때 배관 지도
+    const dev = String(req.query.dev || "").replace(/[^A-Z0-9]/g, ""), m = (req.body && req.body.map) || {};
+    if (dev.length !== 10) { res.status(400).json({ err: "map" }); return; }
+    const s = (v, n) => String(v == null ? "" : v).slice(0, n), f = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+    const map = {
+      loc: (f(m.lat) != null && f(m.lon) != null) ? { lat: f(m.lat), lon: f(m.lon) } : null,
+      mainPipe: s(m.mainPipe, 10), meterToHouseM: f(m.meterToHouseM), heater: s(m.heater, 20),
+      fillBeforeValve: !!m.fillBeforeValve, tcPlace: s(m.tcPlace, 40), thPlace: s(m.thPlace, 40),
+      branches: (Array.isArray(m.branches) ? m.branches : []).slice(0, 20).map((x) => ({
+        name: s(x && x.name, 20), distM: f(x && x.distM), pipe: s(x && x.pipe, 10), fixtures: s(x && x.fixtures, 60), buried: !!(x && x.buried),
+      })),
+      memo: s(m.memo, 500), at: Math.floor(Date.now() / 1000),
+    };
+    await db.ref(`leak/${dev}/map`).set(map); res.json({ ok: true }); return;
   }
   if (op === "token" && req.method === "POST") {
     const t = String((req.body && req.body.token) || "");
@@ -191,8 +323,12 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      // v2
      "qMin", "burstLpm", "burstSec", "burstAckSec", "unexplSec", "contDay", "contNight", "awayL", "idleCloseSec",
      "holdSec", "holdDrop", "useDrop", "nightFrom", "nightTo", "autoProtect", "bigLpm", "ackWaitDay", "ackWaitNight",
-     "openThrOpen", "openThrClosed", "pGain", "pOff", "pmax", "mbId", "mbReg", "mbFmt", "mbScale", "mbUnit"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
+     "openThrOpen", "openThrClosed", "pGain", "pOff", "pmax", "mbId", "mbReg", "mbFmt", "mbScale", "mbUnit",
+     // LK-2.1
+     "kMax", "kMinWin", "tUnstable", "unsureMax", "coldC", "coldSec", "trickleStopFrac", "trickleStopSec", "riseFreeze",
+     "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
     if (b.mode === "prv" || b.mode === "basic") up.mode = b.mode;
+    if (typeof b.freezeWarn === "boolean") up.freezeWarn = b.freezeWarn;
     if (dev.length !== 10 || !Object.keys(up).length) { res.status(400).json({ err: "cfg" }); return; }
     await db.ref(`leak/${dev}/cfg`).update(up); res.json({ ok: true, up }); return;
   }

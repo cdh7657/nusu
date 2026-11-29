@@ -10,5 +10,6 @@
   "leakIndex": {
     "$code": { ".write": "$code.length === 10" }
   },
-  "leakAdmin": { ".read": false, ".write": false }
+  "leakAdmin": { ".read": false, ".write": false },
+  "leakWf": { ".read": false, ".write": false }
 }

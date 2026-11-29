@@ -6,6 +6,19 @@
 #include <random>
 #include <vector>
 #include <string>
+#include <functional>
+
+// LK-2.1 온도·동파 모형 (가정값). 잠긴 배관에서 압력 = 물량 변화 + 온도 변화(kc·ΔTc + kh·ΔTh)
+struct Env {
+  bool on = false;          // 온도 모형 사용
+  bool sensors = true;      // 장치에 온도를 넣는지(false면 NAN = 보정 없는 v2.0과 같음)
+  bool hotSensor = true;    // 온수 센서 유무
+  double kc = 0.04, kh = 0.06;   // 실제(모형) 계수 bar/℃
+  double freezeAt = -1, freezeRate = 0;  // 이 시각부터 잠긴 배관 압력이 시간당 이만큼 오름(바깥 노출 구간 결빙 가정)
+  double tcFixed = NAN;     // 냉수 배관 온도 고정(저온 시험)
+  bool trickle = false; double trickleQ = 0.5, trickleStopAt = -1;  // 물 틀어둠, 이 시각에 흐름이 멈춤(결빙 가정)
+} E;
+struct Therm { double tc = 15, th = 60, lastUseEnd = -1e9; bool hotUse = false; } TH;
 
 struct Use { double tStart; double dur; double q; double rampMs; };  // 초, 초, L/분, 열림 시간(ms)
 
@@ -22,6 +35,7 @@ struct Result { int alerts[AL_COUNT] = {0}; double first[AL_COUNT]; int closes =
 
 Result run(const char* name, std::vector<Use> uses, double leakStart, double leakQ, double hours, bool away = false,
            double burstAt = -1, double burstQ = 0, bool quiet = false) {
+  TH = Therm(); if (!std::isnan(E.tcFixed)) TH.tc = E.tcFixed;
   House h; Core core; SigDetector sd; std::mt19937 rng(3); std::normal_distribution<double> n(0, 0.003);
   Result r; for (int i = 0; i < AL_COUNT; i++) r.first[i] = -1;
   const uint32_t T0 = 1767000000; // 임의 시작 시각(자정 기준 가정)
@@ -38,6 +52,19 @@ Result run(const char* name, std::vector<Use> uses, double leakStart, double lea
         tap += u.q * f;
       }
     }
+    if (E.trickle && (E.trickleStopAt < 0 || ts < E.trickleStopAt)) tap += E.trickleQ;
+    double dTc = 0, dTh = 0;
+    if (E.on && ms % 100 == 0) {      // 0.1초마다 온도 갱신
+      double room = 15 - 8 * std::exp(-std::pow(std::fmod(ts / 3600.0 + 24 - 4, 24) - 0, 2) / 18);  // 새벽 4시 무렵 보일러실 7℃까지 식음
+      double tc0 = TH.tc, th0 = TH.th;
+      if (tap > 0.5) TH.tc += (8 - TH.tc) * 0.02;            // 쓰는 동안 차가운 물(8℃)이 들어옴
+      else TH.tc += (room - TH.tc) * (0.1 / 1800.0);           // 안 쓰면 실내 온도 쪽으로(시정수 30분)
+      if (!std::isnan(E.tcFixed)) TH.tc = E.tcFixed;
+      if (tap > 5) TH.th -= 0.1 * 0.02;                        // 큰 사용(샤워 등) → 온수통 식음
+      if (TH.th < 60) TH.th = std::min(60.0, TH.th + 10.0 / 36000.0);  // 히터 재가열 시간당 10℃
+      TH.th -= 1.0 / 36000.0;                                  // 열손실 시간당 1℃
+      dTc = TH.tc - tc0; dTh = TH.th - th0;
+    }
     double leak = ts >= leakStart && leakStart >= 0 ? leakQ : 0;
     if (burstAt >= 0 && ts >= burstAt) leak += burstQ;
     double qOut, qMeter;
@@ -53,6 +80,8 @@ Result run(const char* name, std::vector<Use> uses, double leakStart, double lea
       double frac = h.p > 0 ? std::sqrt(std::max(0.0, h.p) / h.Ps) : 0;
       qOut = (tap + leak) * frac;
       h.p -= (qOut / 60.0 / 1000.0) / h.C;   // L/ms → bar
+      if (E.on) h.p += E.kc * dTc + E.kh * dTh;
+      if (E.freezeAt >= 0 && ts >= E.freezeAt) h.p += E.freezeRate / 3600000.0;
       if (h.p < 0) h.p = 0;
       qMeter = 0;
     }
@@ -65,7 +94,8 @@ Result run(const char* name, std::vector<Use> uses, double leakStart, double lea
     if (ms % 1000 == 999) {
       Inputs in; in.t = T0 + (uint32_t)(ts); in.hour = (uint8_t)(((long)ts / 3600) % 24);
       in.q = (float)(qSec / qN + std::normal_distribution<double>(0, 0.01)(rng)); if (in.q < 0) in.q = 0;
-      in.p = (float)(accP / accN); in.away = away; in.trickle = false; in.trickleLpm = 0; in.cmdOpen = false; in.cmdTest = false; in.ack = false; in.cmdClose = false;
+      in.p = (float)(accP / accN); in.away = away; in.trickle = E.trickle; in.trickleLpm = E.trickle ? (float)E.trickleQ : 0;
+      if (E.on && E.sensors) { in.tc = (float)TH.tc; in.th = E.hotSensor ? (float)TH.th : NAN; } in.cmdOpen = false; in.cmdTest = false; in.ack = false; in.cmdClose = false;
       Out o = core.step(in, sd.out, sd.nout); sd.nout = 0;
       if (o.act == ACT_CLOSE) { h.valve = false; r.closes++; }
       if (o.act == ACT_OPEN) { h.valve = true; r.opens++; }
@@ -85,6 +115,7 @@ Result run(const char* name, std::vector<Use> uses, double leakStart, double lea
     if (!any) printf(" 알림 없음");
     printf(" | 밸브 잠금 %d·열림 %d", r.closes, r.opens);
     if (leakStart >= 0 || burstAt >= 0) printf(" | 샌 물 %.1fL", r.lostL);
+    if (E.on && E.sensors) printf(" | 배운 계수 냉%.3f·온%.3f(%d구간)", core.k1, core.k2, core.kn);
     printf("\n");
   }
   return r;
@@ -126,4 +157,30 @@ int main() {
   run("낮 욕조 받기 분당 18L 9분(정상)", bath, -1, 0, 24);
   std::vector<Use> fast = {{3 * 3600 + 100, 60, 6, 300}};
   run("새벽 잠금 중 수전을 보통으로 엶(분당 6L)", fast, -1, 0, 5);
+
+  printf("\n== LK-2.1 온도 모형 가정: 잠긴 배관 냉수 %.2f·온수 %.2f bar/℃, 보일러실 새벽 7℃까지 식음, 온수통 재가열 ==\n", 0.04, 0.06);
+  auto d4 = day(4);
+  E = Env(); E.on = true; E.sensors = false;
+  run("겨울 생활 4일 · 온도센서 없음(v2.0)", d4, -1, 0, 96);
+  E = Env(); E.on = true; E.hotSensor = false;
+  run("겨울 생활 4일 · 냉수 센서만", d4, -1, 0, 96);
+  E = Env(); E.on = true;
+  run("겨울 생활 4일 · 냉수+온수 센서", d4, -1, 0, 96);
+  E = Env(); E.on = true;
+  run("겨울 · 냉수+온수 센서 · 누수 분당 0.1L(3일째 새벽)", d4, 2 * 86400 + 2 * 3600, 0.1, 96);
+  E = Env(); E.on = true; E.freezeAt = 2 * 86400 + 1 * 3600; E.freezeRate = 0.6;
+  run("겨울 · 잠긴 동안 바깥 구간 결빙(시간당 0.6bar 상승)", d4, -1, 0, 60);
+  E = Env(); E.on = true; E.tcFixed = 2.0;
+  run("보일러실 배관 2℃ (난방 꺼짐)", {}, -1, 0, 3);
+  E = Env(); E.on = true; E.trickle = true; E.trickleStopAt = 3 * 3600;
+  run("물 틀어둠 0.5L/분 · 새벽 3시에 흐름 멈춤", {}, -1, 0, 6);
+  E = Env(); E.on = true; E.trickle = true;
+  run("물 틀어둠 0.5L/분 · 계속 흐름(정상)", {}, -1, 0, 6);
+  // 배관이 단단하거나 온수통이 커서 온도 영향이 큰 집(계수 4~5배 가정)
+  E = Env(); E.on = true; E.sensors = false; E.kc = 0.15; E.kh = 0.30;
+  run("온도 영향 큰 집 · 겨울 4일 · 온도센서 없음", d4, -1, 0, 96);
+  E = Env(); E.on = true; E.kc = 0.15; E.kh = 0.30;
+  run("온도 영향 큰 집 · 겨울 4일 · 냉수+온수 센서", d4, -1, 0, 96);
+  E = Env(); E.on = true; E.kc = 0.15; E.kh = 0.30;
+  run("온도 영향 큰 집 · 냉수+온수 · 누수 0.1L/분(3일째)", d4, 2 * 86400 + 2 * 3600, 0.1, 96);
 }

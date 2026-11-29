@@ -1049,7 +1049,8 @@ function lkWhen(t){return t?new Date(t*1000).toLocaleString("ko-KR",{month:"nume
 var LK_T={drip:"물을 안 쓰는데 조금씩 새는 것 같아요",decay:"물을 안 쓰는데 압력이 계속 내려가요",flow:"물이 1시간 넘게 계속 흐르고 있어요",offline:"누수알림기 연결이 끊겼어요",
   burst:"물이 아주 많이 흐르고 있어요",unexplained:"아무도 수도를 안 틀었는데 물이 흘러요",residual:"수도를 잠근 뒤에도 물이 조금씩 흘러요",continuous:"물이 오래 계속 흐르고 있어요",
   away_use:"집을 비운 동안 물이 흘렀어요",hold_leak:"물을 안 쓰는데 배관 압력이 빠져요",closed_drop:"잠가 둔 동안 압력이 빠졌어요",protect:"대답이 없어 밸브를 잠갔어요",
-  valve_fault:"밸브가 제대로 안 열린 것 같아요",night_flow:"새벽에도 물이 조금씩 계속 흘러요",sensor:"누수감지기 센서 이상"};
+  valve_fault:"밸브가 제대로 안 열린 것 같아요",night_flow:"새벽에도 물이 조금씩 계속 흘러요",sensor:"누수감지기 센서 이상",
+  cold:"보일러실 배관이 아주 차가워요",trickle_stop:"틀어 둔 물이 멈췄어요 (얼었을 수 있어요)",freeze_risk:"오늘 밤 동파 주의"};
 var LK_ST={open:"열림",hold:"잠그고 압력 확인 중",closed_ok:"잠금 · 새지 않음 확인",leak_held:"누수로 잠가 둠",override:"열림 (직접 엶)"};
 function lkV2(c){var st=LK.st[c];return !!(st&&st.kind==="v2");}
 function lkCmd(c,v){return lkPut(c,"cmd",v,"PATCH");}
@@ -1062,14 +1063,14 @@ function leakSync(){var L=lkHouses();if(!L.length)return Promise.resolve();
     return Promise.all([lkGet(c,"st").catch(function(){return null;}),lkGet(c,"alerts",'?orderBy=%22%24key%22&limitToLast=3').catch(function(){return null;}),lkGet(c,"cfg").catch(function(){return null;})])
      .then(function(a){LK.st[c]=a[0];LK.cfg=LK.cfg||{};LK.cfg[c]=a[2];LK.al[c]=Object.keys(a[1]||{}).map(function(k){var x=a[1][k];x.id=k;return x;}).sort(function(x,y){return (y.t||0)-(x.t||0);});});}))
    .then(function(){if(S.tab==="home"&&!document.getElementById("sh"))render();});}
-function lkOpen(c){var A=LK.al[c]||[];return A.filter(function(a){return !a.ack&&!a.learning&&lkNow()-(a.t||0)<3*86400;})[0];}
+function lkOpen(c){var A=LK.al[c]||[];return A.filter(function(a){return !a.ack&&!a.learning&&!a.adm&&lkNow()-(a.t||0)<3*86400;})[0];}
 function lkState(H){var c=H.leak,st=LK.st[c],a=lkOpen(c);
   if(a)return {cls:"hot",t:LK_T[a.type]||"확인이 필요해요",s:lkWhen(a.t)+" · 눌러서 확인해 주세요",a:a};
   if(!st)return {cls:"",t:"누수알림기 연결 확인 중",s:"장치가 아직 소식을 보내지 않았어요"};
   if(lkNow()-st.t>90*60)return {cls:"hot",t:"누수알림기 연결이 끊겼어요",s:"마지막 연결 "+lkAgo(st.t)+" · 전원·와이파이를 확인해 주세요"};
   var cf=(LK.cfg||{})[c]||{},learn=cf.learnUntil&&cf.learnUntil>lkNow()?" · 우리 집 평균을 배우는 중 ("+Math.ceil((cf.learnUntil-lkNow())/86400)+"일 남음)":"";
   if(st.kind==="v2"){if(st.st==="leak_held")return {cls:"hot",t:"누수로 밸브를 잠가 두었어요",s:"물을 쓰실 땐 '밸브 열기' · 출동 접수해 주세요"};
-    return {cls:"ok",t:"누수감지기 정상 · 밸브 "+(LK_ST[st.st]||st.st),s:(st.away?"집 비움 중 · ":"")+(st.trickle?"물 틀어둠 · ":"")+(st.lastTest?"마지막 점검 "+lkAgo(st.lastTest)+" · ":"")+lkAgo(st.t)};}
+    return {cls:"ok",t:"누수감지기 정상 · 밸브 "+(LK_ST[st.st]||st.st),s:(st.away?"집 비움 중 · ":"")+(st.trickle?"물 틀어둠 · ":"")+(st.lastTest?"마지막 점검 "+lkAgo(st.lastTest)+" · ":"")+(st.tc!=null?"배관 "+(+st.tc).toFixed(0)+"℃ · ":"")+lkAgo(st.t)};}
   return {cls:"ok",t:"누수알림기 정상",s:"지금 "+(+st.p).toFixed(2)+" bar · "+lkAgo(st.t)+learn};}
 function leakHomeHtml(){return lkHouses().map(function(H){var x=lkState(H);
   return '<button type="button" class="item '+x.cls+'" data-go="'+(x.a?"leakalert":"leakdev")+'" data-h="'+esc(H.id)+'"'+(x.a?' data-id="'+esc(x.a.id)+'"':'')+'><span class="m"><span class="t">'+esc(x.t)+'</span><span class="s" style="display:block">'+esc(H.name)+' · '+esc(x.s)+'</span></span><span class="tag'+(x.cls==="ok"?" ok":"")+'">'+(x.a?"확인":"보기")+'</span></button>';}).join("");}
@@ -1131,7 +1132,7 @@ function leakDevSheet(hid){var H=house(hid);if(!H||!H.leak)return;if(lkV2(H.leak
      +'<div class="item"><span class="m"><span class="t">설치 방식</span></span><span class="tag">'+(cf.mode==="basic"?"감압밸브 없음":"감압밸브+탱크")+'</span></div></div>':'')
    +'<button type="button" class="btn hot" data-go="leaktest" data-h="'+esc(H.id)+'">잠금 테스트 (10분)</button>'
    +leakPushBtn()
-   +(A.length?'<div class="field"><span class="lbl">최근 알림</span>'+A.map(function(a){return '<p class="sub">'+esc(lkWhen(a.t))+' · '+esc(LK_T[a.type]||a.type)+(a.learning?" (학습 중·관리자만)":"")+(a.ack?" · 확인함":"")+'</p>';}).join("")+'</div>':'')
+   +(A.length?'<div class="field"><span class="lbl">최근 알림</span>'+A.filter(function(a){return !a.adm;}).map(function(a){return '<p class="sub">'+esc(lkWhen(a.t))+' · '+esc(LK_T[a.type]||a.type)+(a.learning?" (학습 중·관리자만)":"")+(a.ack?" · 확인함":"")+'</p>';}).join("")+'</div>':'')
    +'<p class="sub">장치 코드 '+esc(lkPretty(c))+'</p><button type="button" class="lnk" id="lkUn">이 집에서 연결 끊기</button>');
   $("#lkUn").onclick=function(){if(!this.dataset.arm){this.dataset.arm=1;this.textContent="한 번 더 누르면 끊어요";return;}
     if(S.pushTok)fetch(lkUrl(c,"tokens/"+lkHash(S.pushTok)),{method:"DELETE"}).catch(function(){});delete H.leak;save();closeSheet();render();toast("연결을 끊었어요");};}
@@ -1147,7 +1148,7 @@ function leakDev2(H){var c=H.leak,x=lkState(H),st=LK.st[c]||{},A=LK.al[c]||[],he
    +'<button type="button" class="btn ghost" id="l2Fx">수전 등록</button>'
    +(held?'<button type="button" class="btn hot" id="l2Book">출동 접수하기</button>':'')
    +leakPushBtn()
-   +(A.length?'<div class="field"><span class="lbl">최근 알림</span>'+A.map(function(a){return '<p class="sub">'+esc(lkWhen(a.t))+' · '+esc(LK_T[a.type]||a.type)+(a.ack?" · 확인함":"")+'</p>';}).join("")+'</div>':'')
+   +(A.length?'<div class="field"><span class="lbl">최근 알림</span>'+A.filter(function(a){return !a.adm;}).map(function(a){return '<p class="sub">'+esc(lkWhen(a.t))+' · '+esc(LK_T[a.type]||a.type)+(a.ack?" · 확인함":"")+'</p>';}).join("")+'</div>':'')
    +'<p class="sub">집 비움: 물 쓰면 바로 알리고 잠가요. 물 틀어둠: 겨울에 수도를 조금 틀어 둘 때 그만큼은 누수로 안 봐요.</p>'
    +'<p class="sub">장치 코드 '+esc(lkPretty(c))+'</p><button type="button" class="lnk" id="lkUn">이 집에서 연결 끊기</button>');
   var done=function(m){toast(m);setTimeout(function(){leakSync().then(function(){if(document.getElementById("sh"))leakDev2(H);});},6000);};

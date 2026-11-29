@@ -7,6 +7,11 @@
 //                  - 밸브가 열려 있을 때: 장시간 흐름·설명 안 되는 흐름·큰 흐름·집 비움 중 사용 판정
 //                  - 1시간 안 쓰면 밸브를 잠그고 3분 압력시험 → 유지되면 "새지 않음 확인" 상태로 대기
 //                  - 잠긴 동안 열림 파형이 오면 즉시 열고, 파형 없이 압력이 빠지면 누수로 보고 잠근 채 알림
+// 3) 온도 보정(LK-2.1): 잠긴 배관은 물 온도만 변해도 압력이 오르내린다. 냉수·온수 배관 온도(DS18B20)로
+//    "온도 때문에 변한 압력"을 빼고 판정한다. 계수는 그 집에서 잠긴 동안 "데워지는" 구간에서만 배운다
+//    (누수는 압력을 내리기만 하므로, 오르는 구간에서 배우면 누수가 계수에 섞여 들어가지 않는다)
+// 4) 동파 위험 신호(보조 기능, 알림만): 배관 저온, 틀어 둔 물이 멈춤, 잠긴 동안 온도로 설명 안 되는 압력 상승
+//    → 날씨와 합쳐서 최종 문구는 서버가 정한다. 계량기함·땅속 구간은 못 본다
 // 모든 기준값은 Cfg 로 바꿀 수 있고, 서버 /leak/{코드}/cfg 로 내려받는다. 기준값은 시험 전 초기값이다.
 #pragma once
 #include <math.h>
@@ -80,10 +85,12 @@ struct SigDetector {
 enum State { ST_OPEN = 0, ST_HOLD = 1, ST_CLOSED_OK = 2, ST_LEAK_HELD = 3, ST_OVERRIDE = 4 };
 enum Alert {
   AL_NONE = 0, AL_BURST, AL_UNEXPLAINED, AL_RESIDUAL, AL_CONTINUOUS, AL_AWAY_USE,
-  AL_HOLD_LEAK, AL_CLOSED_DROP, AL_VALVE_FAULT, AL_NIGHT_FLOW, AL_SENSOR, AL_PROTECT, AL_COUNT
+  AL_HOLD_LEAK, AL_CLOSED_DROP, AL_VALVE_FAULT, AL_NIGHT_FLOW, AL_SENSOR, AL_PROTECT,
+  AL_COLD, AL_TRICKLE_STOP, AL_PRESS_RISE, AL_TEMP_UNSURE, AL_COUNT
 };
 static const char* ALERT_NAME[AL_COUNT] = {"", "burst", "unexplained", "residual", "continuous", "away_use",
-                                           "hold_leak", "closed_drop", "valve_fault", "night_flow", "sensor", "protect"};
+                                           "hold_leak", "closed_drop", "valve_fault", "night_flow", "sensor", "protect",
+                                           "cold", "trickle_stop", "press_rise", "temp_unsure"};
 enum Action { ACT_NONE = 0, ACT_OPEN = 1, ACT_CLOSE = 2 };
 
 struct Cfg {
@@ -107,6 +114,15 @@ struct Cfg {
   float bigLpm = 12.0f;       // 설명 안 되는 흐름이 이만큼 크면 확인 기다리지 않고 잠금
   uint32_t ackWaitDay = 1800, ackWaitNight = 600; // 확인 질문 뒤 응답 없으면 잠그기까지(초)
   float openThrOpen = 0.012f, openThrClosed = 0.04f; // 파형 기준(밸브 열림/잠김). 잠김 기준은 그 집 배관 탄성으로 설치 때 맞춤
+  // 온도 보정
+  float kMax = 0.20f;         // 압력-온도 계수 상한(bar/℃). 이보다 크게 배워지면 잘못 배운 것으로 보고 자름
+  uint8_t kMinWin = 3;        // 이만큼 배워야 보정을 씀
+  float tUnstable = 0.5f;     // 보정을 아직 못 배웠는데 시험 중 온도가 이만큼 변하면 판정 보류(오경보 방지)
+  uint8_t unsureMax = 3;      // 판정 보류가 연달아 이만큼 나오면 누수로 알림(계속 빠지는 건 숨기지 않음)
+  // 동파 위험 신호
+  float coldC = 3.0f; uint32_t coldSec = 600;        // 배관(냉수) 온도가 이 밑으로 10분 → 저온 알림
+  float trickleStopFrac = 0.3f; uint32_t trickleStopSec = 300; // 틀어 둔 물이 설정의 30% 밑으로 5분 → 멈춤 알림
+  float riseFreeze = 0.30f;   // 잠긴 동안 30분 사이 온도로 설명 안 되는 압력 상승(bar)
 };
 
 struct Inputs {
@@ -114,6 +130,7 @@ struct Inputs {
   uint8_t hour;    // 현지 시각(시)
   float q;         // L/분, <0 이면 유량계 오류
   float p;         // bar, 1초 평균. <0 이면 압력센서 오류
+  float tc = NAN, th = NAN;  // 냉수·온수 배관 온도(℃). 센서 없으면 NAN
   bool away, trickle; float trickleLpm;
   bool cmdOpen;    // 고객앱 "열기"
   bool cmdTest;    // 고객앱 "지금 점검"
@@ -141,19 +158,65 @@ struct Core {
   float nightMin = 1e9; int nightDays = 0; uint8_t lastHour = 255;
   uint32_t lastTestPass = 0;
   uint32_t askT = 0; bool acked = false;   // 확인 질문을 보낸 시각, 고객 응답
+  // 온도 보정
+  float k1 = 0, k2 = 0; int kn = 0;              // 냉수·온수 계수(bar/℃), 배운 구간 수
+  double sAA = 0, sAB = 0, sBB = 0, sAP = 0, sBP = 0;
+  float tcRef = NAN, thRef = NAN;                // 잠근 순간 온도
+  uint32_t winT = 0; float winP = 0, winTc = NAN, winTh = NAN;  // 배우기 구간(10분)
+  uint8_t unsure = 0;
+  float tc10[10], th10[10];                      // 10분 온도 기록(pRef10과 같은 칸)
+  float r30[30], r30c[30], r30h[30]; int i30 = 0, n30 = 0; // 잠긴 동안 30분(1분 간격) 보정 압력·온도
+  // 동파 위험
+  uint32_t coldSince = 0, trOk = 0, trLow = 0;
+  float lastPc = 0;                              // 보정한 압력(상태 보고용)
+
+  bool kReady() const { return kn >= c.kMinWin; }
+  static float dT(float a, float b) { return (isnan(a) || isnan(b)) ? 0.0f : a - b; }
+  // 잠근 뒤 온도로 생겼을 압력 변화(bar). 보정은 한쪽으로만 쓴다:
+  //  - 빠짐 판정(누수): 식어서 빠진 만큼만 되돌려 줌 → 보정 때문에 없는 하강이 생기지 않음
+  //  - 오름 판정(결빙): 데워져서 오른 만큼만 빼 줌 → 보정 때문에 없는 상승이 생기지 않음
+  //  계수를 잘못 배워도(예: 온수 센서 없이 온수통 영향이 냉수 계수에 섞임) 오경보를 새로 만들지 않게 하려는 것
+  float thermal(const Inputs& in) const {
+    if (valveOpen || !kReady()) return 0;
+    return k1 * dT(in.tc, tcRef) + k2 * dT(in.th, thRef);
+  }
+  float comp(const Inputs& in) const { float T = thermal(in); return in.p - (T < 0 ? T : 0); }
+  float compRise(const Inputs& in) const { float T = thermal(in); return in.p - (T > 0 ? T : 0); }
+  // 잠긴 동안 "데워지는" 10분 구간만 배움: ΔP = k1·ΔTc + k2·ΔTh  (최소제곱, 작은 정규화)
+  void learn(const Inputs& in, uint32_t t, bool quiet) {
+    if (!winT || !quiet) { winT = t; winP = in.p; winTc = in.tc; winTh = in.th; return; }
+    if (t - winT < 600) return;
+    float a = dT(in.tc, winTc), b = dT(in.th, winTh), dp = in.p - winP;
+    winT = t; winP = in.p; winTc = in.tc; winTh = in.th;
+    bool warm = (a > 0.2f || b > 0.2f) && a > -0.05f && b > -0.05f;
+    if (!warm || dp <= 0) return;
+    sAA += a * a; sAB += a * b; sBB += b * b; sAP += a * dp; sBP += b * dp; kn++;
+    const double L = 0.05;  // 정규화: 한쪽 온도만 변한 구간이 많아도 계수가 튀지 않게
+    double A = sAA + L, B = sAB, D = sBB + L, det = A * D - B * B;
+    if (det <= 0) return;
+    float x = (float)((D * sAP - B * sBP) / det), y = (float)((A * sBP - B * sAP) / det);
+    k1 = fminf(fmaxf(x, 0.0f), c.kMax); k2 = fminf(fmaxf(y, 0.0f), c.kMax);
+  }
 
   bool fire(Out& o, uint8_t a, uint32_t t, uint32_t cool = 6 * 3600) {
     if (lastFire[a] && t - lastFire[a] < cool) return false;
     lastFire[a] = t; if (o.na < 6) o.alerts[o.na++] = a; return true;
   }
   void go(uint8_t s, uint32_t t) { st = s; stSince = t; }
-  void doClose(Out& o, uint32_t t, float p) { o.act = ACT_CLOSE; valveOpen = false; p0 = p; for (int i = 0; i < 10; i++) pRef10[i] = p; }
+  float curTc = NAN, curTh = NAN;
+  void doClose(Out& o, uint32_t t, float p) {
+    o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh;
+    for (int i = 0; i < 10; i++) { pRef10[i] = p; tc10[i] = curTc; th10[i] = curTh; }
+    n30 = 0; i30 = 0; winT = 0;
+  }
   void doOpen(Out& o, uint32_t t, bool bySig) { o.act = ACT_OPEN; valveOpen = true; openedAt = t; openedBySig = bySig; }
 
   // 1초마다 호출. sigs: 지난 1초 동안 SigDetector 가 찾은 파형
   Out step(const Inputs& in, const Sig* sigs, int ns) {
     Out o = {ACT_NONE, {0}, 0, 0};
     uint32_t t = in.t;
+    curTc = in.tc; curTh = in.th;
+    float pc = comp(in); lastPc = pc;
     bool openSig = false, stepSig = false;
     for (int i = 0; i < ns; i++) {
       if (sigs[i].type == SIG_OPEN) { openSig = true; lastOpenSig = t; lastSig = t; }
@@ -169,9 +232,32 @@ struct Core {
     float qEff = in.trickle ? fmaxf(0, q - in.trickleLpm) : q;
     bool night = c.nightFrom <= c.nightTo ? (in.hour >= c.nightFrom && in.hour < c.nightTo)
                                           : (in.hour >= c.nightFrom || in.hour < c.nightTo);
-    // 10분 압력 기록(1분 간격)
-    if (!lastMin || t - lastMin >= 60) { lastMin = t; pRef10[r10] = in.p; r10 = (r10 + 1) % 10; }
-    float pMax10 = in.p; for (int i = 0; i < 10; i++) if (pRef10[i] > pMax10) pMax10 = pRef10[i];
+    // 10분 압력 기록(1분 간격). 잠긴 동안은 온도 보정한 압력으로 기록
+    if (!lastMin || t - lastMin >= 60) {
+      lastMin = t; pRef10[r10] = pc; tc10[r10] = in.tc; th10[r10] = in.th; r10 = (r10 + 1) % 10;
+      if (!valveOpen) { r30[i30] = compRise(in); r30c[i30] = in.tc; r30h[i30] = in.th; i30 = (i30 + 1) % 30; if (n30 < 30) n30++; }
+    }
+    float pMax10 = pc; for (int i = 0; i < 10; i++) if (pRef10[i] > pMax10) pMax10 = pRef10[i];
+    float tSwing10 = 0;  // 10분 안 온도 변화 폭(냉·온수 중 큰 쪽)
+    for (int i = 0; i < 10; i++) { tSwing10 = fmaxf(tSwing10, fabsf(dT(in.tc, tc10[i]))); tSwing10 = fmaxf(tSwing10, fabsf(dT(in.th, th10[i]))); }
+
+    // ---- 동파 위험 신호 (알림만, 밸브는 움직이지 않음) ----
+    if (!isnan(in.tc) && in.tc < c.coldC) { if (!coldSince) coldSince = t; if (t - coldSince >= c.coldSec) { o.info = in.tc; fire(o, AL_COLD, t, 12 * 3600); } }
+    else coldSince = 0;
+    if (in.trickle && valveOpen && in.trickleLpm > 0 && in.q >= 0) {
+      if (in.q >= in.trickleLpm * 0.5f) { if (!trOk) trOk = t; trLow = 0; }
+      else if (in.q < in.trickleLpm * c.trickleStopFrac && trOk && t - trOk >= 60) {
+        if (!trLow) trLow = t;
+        if (t - trLow >= c.trickleStopSec && fire(o, AL_TRICKLE_STOP, t, 3 * 3600)) { trOk = 0; trLow = 0; }
+      }
+    } else { trOk = 0; trLow = 0; }
+    if (!valveOpen && n30 >= 30) {   // 잠긴 지 30분 이상: 30분 사이 최저점보다 많이 오르고, 냉수 온도는 안 오름
+      int old = i30;                 // 가장 오래된 칸
+      float mn = r30[0]; for (int i = 1; i < 30; i++) if (r30[i] < mn) mn = r30[i];
+      bool warming = dT(in.tc, r30c[old]) > 0.2f || (kReady() ? false : dT(in.th, r30h[old]) > 0.5f);
+      float pr = compRise(in);
+      if (pr - mn >= c.riseFreeze && !warming) { o.info = pr - mn; fire(o, AL_PRESS_RISE, t, 6 * 3600); }
+    }
 
     // 집 비움 누적
     if (in.away && !awayPrev) awayVol = 0;
@@ -253,20 +339,30 @@ struct Core {
       }
       case ST_HOLD: {
         if (openSig) { doOpen(o, t, true); go(ST_OPEN, t); break; }        // 누가 수전을 엶
-        if (p0 - in.p >= c.holdDrop) {                                       // 아무도 안 여는데 압력이 빠짐
-          o.info = p0 - in.p;
+        if (p0 - pc >= c.holdDrop) {                                         // 아무도 안 여는데 (온도 보정한) 압력이 빠짐
+          o.info = p0 - pc;
+          float sw = fmaxf(fabsf(dT(in.tc, tcRef)), fabsf(dT(in.th, thRef)));
+          if (!kReady() && sw > c.tUnstable && unsure + 1 < c.unsureMax) {
+            // 온도가 크게 변하는 중이라 누수인지 식어서 빠진 건지 모름 → 열고 나중에 다시 시험
+            unsure++; fire(o, AL_TEMP_UNSURE, t, 24 * 3600);
+            doOpen(o, t, false); go(ST_OPEN, t); lastSig = t; break;
+          }
+          unsure = 0;
           fire(o, AL_HOLD_LEAK, t, 24 * 3600);
           if (c.autoProtect) go(ST_LEAK_HELD, t); else { doOpen(o, t, false); go(ST_OPEN, t); }
           break;
         }
-        if (t - stSince >= c.holdSec) { lastTestPass = t; go(ST_CLOSED_OK, t); }
+        if (t - stSince >= c.holdSec) { lastTestPass = t; unsure = 0; go(ST_CLOSED_OK, t); }
         break;
       }
       case ST_CLOSED_OK: {
         if (openSig || stepSig) { doOpen(o, t, true); go(ST_OPEN, t); break; }   // 사용 → 즉시 열기
-        if (pMax10 - in.p >= c.useDrop) {                                       // 파형 없이 빠짐
-          o.info = pMax10 - in.p;
-          if (in.away) { fire(o, AL_CLOSED_DROP, t, 3600); if (c.autoProtect) { go(ST_LEAK_HELD, t); break; } }
+        learn(in, t, t - lastSig > 600);                                         // 조용한 10분 구간으로 온도 계수 배우기
+        if (pMax10 - pc >= c.useDrop) {                                         // 파형 없이 빠짐
+          o.info = pMax10 - pc;
+          bool thermal = !kReady() && tSwing10 > c.tUnstable;                    // 못 배웠는데 온도가 크게 변함
+          if (in.away && thermal) { fire(o, AL_TEMP_UNSURE, t, 24 * 3600); }
+          else if (in.away) { fire(o, AL_CLOSED_DROP, t, 3600); if (c.autoProtect) { go(ST_LEAK_HELD, t); break; } }
           doOpen(o, t, true); go(ST_OPEN, t);   // 평소: 천천히 연 수전일 수 있으니 열고, 열린 뒤 판정(설명 안 되는 흐름)으로 확인
           startHadSig = false; flowStart = t; flowing = true; lastFlow = t;
         }
