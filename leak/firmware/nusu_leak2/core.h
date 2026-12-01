@@ -104,7 +104,13 @@ struct Cfg {
   float residualMax = 3.0f;
   uint32_t contDay = 1200, contNight = 900; // 장시간 흐름(초)
   float awayL = 10.0f;        // 집 비움 중 누적
-  uint32_t idleCloseSec = 3600, idleCloseAwaySec = 60; // 안 쓰면 잠그기까지
+  uint32_t idleCloseSec = 3600, idleCloseAwaySec = 60; // (idleCloseSec는 J②부터 안 씀) 집 비움 잠금까지 조용한 시간
+  // J② (12/1): 밸브는 평소 열림. 잠금은 ① 압력시험 3분 ② 집 비움 ③ 누수 잠금 세 가지뿐
+  uint32_t testEverySec = 3600; // 마지막 시험 뒤 이만큼 지나야 다음 시험
+  uint32_t testQuietSec = 600;  // 유량 0이 이만큼 이어져야 시험 시작(물 쓰는 중이면 미룸)
+  float qZero = 0.05f;          // 이 밑이면 "유량 0"(L/분). 유량계 시동유량 2L/h ≈ 0.033
+  uint32_t noTestSec = 3600;    // 시험할 때가 됐는데 유량이 한 번도 0이 안 된 채 이만큼 이어지면 "지속 흐름" 알림
+  float fastDrop = 0.5f;        // 시험 중 2초 안에 이만큼 빠지면 수전 사용 → 시험 취소, 바로 열기
   uint32_t holdSec = 180;     // 잠근 직후 압력시험
   float holdDrop = 0.15f;     // 시험 중 이만큼 빠지면 누수
   float useDrop = 0.30f;      // 확인 상태에서 10분 안에 이만큼 빠지면 "파형 없는 하강"
@@ -163,6 +169,17 @@ struct Core {
   uint32_t badQ = 0, badP = 0;
   float nightMin = 1e9; int nightDays = 0; uint8_t lastHour = 255;
   uint32_t lastTestPass = 0;
+  uint32_t lastTestDone = 0, schedBase = 0, zeroSince = 0, lastZero = 0; // 시험 일정: 마지막 시험 끝, 기준 시각, 유량 0 시작
+  bool awayLock = false;        // 이번 잠금이 집 비움 잠금인지
+  uint32_t dropSince = 0;       // 시험 중 하강이 처음 기준을 넘은 시각(2초 더 보고 판정)
+  float pHist[3] = {0, 0, 0}; uint8_t pHi = 0; // 최근 3초 압력(빠른 하강 판정)
+  // 지금 잠긴 이유: 0 열림, 1 시험 잠금, 2 집 비움 잠금, 3 누수 잠금 (정전 처리에 씀)
+  uint8_t lockKind() const {
+    if (st == ST_LEAK_HELD) return 3;
+    if (valveOpen) return 0;
+    if (st == ST_CLOSED_OK || (st == ST_HOLD && awayLock)) return 2;
+    return 1;
+  }
   uint32_t askT = 0; bool acked = false;   // 확인 질문을 보낸 시각, 고객 응답
   // 온도 보정
   float k1 = 0, k2 = 0; int kn = 0;              // 냉수·온수 계수(bar/℃), 배운 구간 수
@@ -211,7 +228,7 @@ struct Core {
   void go(uint8_t s, uint32_t t) { st = s; stSince = t; }
   float curTc = NAN, curTh = NAN;
   void doClose(Out& o, uint32_t t, float p) {
-    o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh;
+    o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh; dropSince = 0;
     for (int i = 0; i < 10; i++) { pRef10[i] = p; tc10[i] = curTc; th10[i] = curTh; }
     n30 = 0; i30 = 0; winT = 0;
   }
@@ -228,6 +245,11 @@ struct Core {
     uint32_t t = in.t;
     curTc = in.tc; curTh = in.th;
     float pc = comp(in); lastPc = pc;
+    float pc2ago = pHist[pHi];                 // 2~3초 전 압력
+    pHist[pHi] = pc; pHi = (pHi + 1) % 3;
+    if (!schedBase) schedBase = t;
+    if (in.q >= 0 && in.q < c.qZero) { if (!zeroSince) zeroSince = t; lastZero = t; } else zeroSince = 0;
+    if (!lastZero) lastZero = t;
     bool openSig = false, stepSig = false;
     for (int i = 0; i < ns; i++) {
       if (sigs[i].type == SIG_OPEN) { openSig = true; lastOpenSig = t; lastSig = t; }
@@ -277,7 +299,7 @@ struct Core {
     // 고객 "열기"
     if (in.cmdOpen && (st != ST_OPEN && st != ST_OVERRIDE)) { doOpen(o, t, false); go(ST_OVERRIDE, t); return o; }
     if (in.cmdOpen && st == ST_OPEN) { go(ST_OVERRIDE, t); }
-    if (in.cmdClose && valveOpen) { doClose(o, t, in.p); go(ST_HOLD, t); askT = 0; return o; }
+    if (in.cmdClose && valveOpen) { doClose(o, t, in.p); awayLock = false; go(ST_LEAK_HELD, t); askT = 0; return o; }  // 고객 "잠그기" = 누수 잠금(고객이 "열기"로 품)
 
     switch (st) {
       case ST_OPEN:
@@ -343,32 +365,57 @@ struct Core {
         }
         if (in.hour >= 2 && in.hour < 5 && in.q >= 0 && qEff < nightMin) nightMin = qEff;
 
-        // 안 쓰면 잠그기 (또는 "지금 점검")
-        uint32_t idleNeed = in.away ? c.idleCloseAwaySec : c.idleCloseSec;
-        bool idle = !flowing && (t - lastFlow >= idleNeed || !lastFlow) && (t - lastSig >= idleNeed || !lastSig) && t - stSince >= idleNeed;
-        if (st == ST_OPEN && !in.trickle && in.p > 0 && (idle || in.cmdTest) && !flowing) { doClose(o, t, in.p); go(ST_HOLD, t); }
+        // J② 압력시험: 마지막 시험 뒤 1시간 + 유량 0이 10분 → 3분 잠금 시험. 물 쓰는 중이면 미룸
+        bool quiet = zeroSince && t - zeroSince >= c.testQuietSec && !flowing;
+        uint32_t base = lastTestDone ? lastTestDone : schedBase;
+        bool due = t - base >= c.testEverySec;
+        bool manual = in.cmdTest && zeroSince && t - zeroSince >= 30 && !flowing;   // 고객 "지금 점검": 30초만 조용하면
+        if (st == ST_OPEN && !in.trickle && in.p > 0 && !in.away && ((quiet && due) || manual)) {
+          doClose(o, t, in.p); awayLock = false; go(ST_HOLD, t); break;
+        }
+        // 집 비움 잠금: 집 비움 중 조용하면 잠그고 시험 → 통과하면 잠근 채 유지
+        if (st == ST_OPEN && in.away && !in.trickle && in.p > 0 && !flowing && zeroSince && t - zeroSince >= c.idleCloseAwaySec) {
+          doClose(o, t, in.p); awayLock = true; go(ST_HOLD, t); break;
+        }
+        // 계속 흘러서 시험을 못 함 → "지속 흐름" (물 틀어 둠 = 동파 주의 상태면 뺌)
+        if (st == ST_OPEN && !in.trickle && due && t - lastZero >= c.noTestSec) {
+          o.info = q; fire(o, AL_CONTINUOUS, t, rF);
+        }
         break;
       }
       case ST_HOLD: {
-        if (openSig) { doOpen(o, t, true); go(ST_OPEN, t); break; }        // 누가 수전을 엶
+        if (openSig || stepSig || pc2ago - pc >= c.fastDrop) {               // 수전 사용(압력 급락) → 시험 취소, 바로 열기
+          doOpen(o, t, true); go(ST_OPEN, t); awayLock = false; break;       //   (취소는 시험으로 치지 않음 → 다시 조용해지면 시험)
+        }
+        // 하강이 기준을 넘어도 2초 더 봄: 수전을 막 연 첫 1초는 "급락"이 아직 덜 보여 누수로 오판할 수 있음
+        if (p0 - pc >= c.holdDrop && !dropSince) { dropSince = t; break; }
+        if (p0 - pc < c.holdDrop) { dropSince = 0; }
+        else if (t - dropSince < 2) break;
         if (p0 - pc >= c.holdDrop) {                                         // 아무도 안 여는데 (온도 보정한) 압력이 빠짐
+          dropSince = 0;
           o.info = p0 - pc;
           float sw = fmaxf(fabsf(dT(in.tc, tcRef)), fabsf(dT(in.th, thRef)));
           if (!kReady() && sw > c.tUnstable && unsure + 1 < c.unsureMax) {
             // 온도가 크게 변하는 중이라 누수인지 식어서 빠진 건지 모름 → 열고 나중에 다시 시험
             unsure++; fire(o, AL_TEMP_UNSURE, t, 24 * 3600);
-            doOpen(o, t, false); go(ST_OPEN, t); lastSig = t; break;
+            doOpen(o, t, false); go(ST_OPEN, t); lastSig = t; lastTestDone = t; awayLock = false; break;
           }
           unsure = 0;
           fire(o, AL_HOLD_LEAK, t, 24 * 3600);
+          lastTestDone = t; awayLock = false;
           if (c.autoProtect) go(ST_LEAK_HELD, t); else { doOpen(o, t, false); go(ST_OPEN, t); }
           break;
         }
-        if (t - stSince >= c.holdSec) { lastTestPass = t; unsure = 0; go(ST_CLOSED_OK, t); }
+        if (t - stSince >= c.holdSec) {                                      // 통과
+          lastTestPass = t; lastTestDone = t; unsure = 0;
+          if (awayLock && in.away) go(ST_CLOSED_OK, t);                      // 집 비움: 잠근 채 유지
+          else { awayLock = false; doOpen(o, t, false); go(ST_OPEN, t); }    // 평소: 바로 다시 엶
+        }
         break;
       }
-      case ST_CLOSED_OK: {
-        if (openSig || stepSig) { doOpen(o, t, true); go(ST_OPEN, t); break; }   // 사용 → 즉시 열기
+      case ST_CLOSED_OK: {   // J②부터는 집 비움 잠금 상태
+        if (!in.away) { doOpen(o, t, false); go(ST_OPEN, t); awayLock = false; break; }   // 집 비움 해제 → 열기
+        if (openSig || stepSig) { doOpen(o, t, true); go(ST_OPEN, t); awayLock = false; break; }   // 사용 → 즉시 열기
         learn(in, t, t - lastSig > 600);                                         // 조용한 10분 구간으로 온도 계수 배우기
         if (pMax10 - pc >= c.useDrop) {                                         // 파형 없이 빠짐
           o.info = pMax10 - pc;

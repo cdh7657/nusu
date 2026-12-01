@@ -48,9 +48,19 @@ const W2 = {
   temp_unsure: ["[관리자] 온도 변화로 점검 판정 보류", "잠금 점검 중 배관 온도가 크게 변해 다시 점검함. 반복되면 온도센서 위치·온수 센서 확인"],
 };
 const ADMIN_ONLY = { press_rise: 1, temp_unsure: 1 };
+// LK-2.2 전동볼밸브: valve_fault 의 info 값으로 종류를 나눔
+const VALVE_FAULT = {
+  1: ["⚠️ 밸브가 끝까지 안 잠겨요", "잠근 뒤에도 물이 지나가서 다시 열어 두었어요. 밸브 점검이 필요해요. 접수해 주세요."],
+  3: ["⚠️ 밸브가 움직이지 않아요 (고착)", "10초 안에 끝까지 못 돌았어요. 물이 안 나오면 밸브 손잡이로 직접 열고 접수해 주세요."],
+  4: ["⚠️ 밸브가 중간에 멈춰 있어요", "물이 약하게 나올 수 있어요. 밸브 손잡이로 끝까지 열고 접수해 주세요."],
+  5: ["ℹ️ 밸브를 손잡이로 돌린 것 같아요", "장치가 둔 위치와 달라요. 일부러 돌리신 게 아니면 접수해 주세요."],
+};
 function words(a, owner) {
   const house = owner.house || owner.name || "우리 집";
   const learn = a.learning ? "[학습 중·관리자만] " : "";
+  if (a.type === "valve_fault" && VALVE_FAULT[Math.round(a.info)]) {
+    const w = VALVE_FAULT[Math.round(a.info)]; return { title: learn + w[0], body: `${house} · ${w[1]}` };
+  }
   if (W2[a.type]) {
     const w = W2[a.type], body = (a.valve === "closed" && w[2]) ? w[2] : w[1];
     return { title: learn + w[0], body: `${house} · ${body}` };
@@ -331,7 +341,10 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "openThrOpen", "openThrClosed", "pGain", "pOff", "pmax", "mbId", "mbReg", "mbFmt", "mbScale", "mbUnit",
      // LK-2.1
      "kMax", "kMinWin", "tUnstable", "unsureMax", "coldC", "coldSec", "trickleStopFrac", "trickleStopSec", "riseFreeze",
-     "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
+     "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH",
+     // LK-2.2 전동볼밸브·J② 시험 일정
+     "valveTimeoutMs", "valveRunMs", "valveSettleMs", "valveMa", "vFb", "vSwap", "vinMin", "vinDiv", "openCheckSec",
+     "testEverySec", "testQuietSec", "qZero", "noTestSec", "fastDrop", "idleCloseAwaySec"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
     if (b.mode === "prv" || b.mode === "basic") up.mode = b.mode;
     if (typeof b.freezeWarn === "boolean") up.freezeWarn = b.freezeWarn;
     if (dev.length !== 10 || !Object.keys(up).length) { res.status(400).json({ err: "cfg" }); return; }
