@@ -128,6 +128,7 @@ struct Cfg {
   float coldC = 3.0f; uint32_t coldSec = 600;        // 배관(냉수) 온도가 이 밑으로 10분 → 저온 알림
   float trickleStopFrac = 0.3f; uint32_t trickleStopSec = 300; // 틀어 둔 물이 설정의 30% 밑으로 5분 → 멈춤 알림
   float riseFreeze = 0.30f;   // 잠긴 동안 30분 사이 온도로 설명 안 되는 압력 상승(bar)
+  uint32_t openCheckSec = 10; // 수전 파형으로 연 뒤 압력 회복 확인 시점(초). 전동볼밸브 3~5초 + 여유
 };
 
 struct Inputs {
@@ -214,6 +215,11 @@ struct Core {
     for (int i = 0; i < 10; i++) { pRef10[i] = p; tc10[i] = curTc; th10[i] = curTh; }
     n30 = 0; i30 = 0; winT = 0;
   }
+  // 전동볼밸브가 다 잠긴 뒤 호출: 잠그는 3~5초 동안의 압력이 아니라 "다 잠긴 압력"을 시험 기준으로 다시 잡음
+  void closeDone(float p) {
+    if (valveOpen || p <= 0 || st != ST_HOLD) return;
+    p0 = p; for (int i = 0; i < 10; i++) pRef10[i] = p;
+  }
   void doOpen(Out& o, uint32_t t, bool bySig) { o.act = ACT_OPEN; valveOpen = true; openedAt = t; openedBySig = bySig; }
 
   // 1초마다 호출. sigs: 지난 1초 동안 SigDetector 가 찾은 파형
@@ -278,7 +284,7 @@ struct Core {
       case ST_OVERRIDE: {
         if (st == ST_OVERRIDE && t - stSince >= c.overrideSec) go(ST_OPEN, t);
         // 열린 뒤 압력 회복 확인(파형으로 연 경우)
-        if (openedBySig && openedAt && t - openedAt == 5 && !isnan(pSupply) && in.p < pSupply - 0.5f && qEff < c.qMin)
+        if (openedBySig && openedAt && t - openedAt == c.openCheckSec && !isnan(pSupply) && in.p < pSupply - 0.5f && qEff < c.qMin)
           fire(o, AL_VALVE_FAULT, t, 3600);
         // 평소 정지 압력 학습
         if (qEff < c.qMin && t - lastSig > 30) pSupply = isnan(pSupply) ? in.p : pSupply + (in.p - pSupply) * 0.01f;
