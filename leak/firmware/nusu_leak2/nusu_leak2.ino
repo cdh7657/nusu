@@ -87,6 +87,8 @@ static uint16_t VALVE_SETTLE_MS = 1500;   // 다 돈 뒤 압력이 가라앉을 
 static uint16_t VALVE_MA = 500;           // 정격 전류(mA, 공개 사양). 기록용 — 전류 제한은 DRV8871 ILIM 62kΩ(약 1A)
 static bool     V_FB = true;              // 끝 접점 사용
 static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘이 반대면 1
+static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
+static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
 Preferences nv;
 WebServer web(80);
 DNSServer dns;
