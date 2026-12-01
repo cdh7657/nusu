@@ -249,8 +249,8 @@ void capRequest(const char* kind, uint32_t trigN, uint16_t pre, uint16_t post, u
   }
 }
 const char* stName(uint8_t s);
-int db(const char* method, const String& path, const String& body, String* out);
-String num(float v, int d);
+int db(const char* method, const String& path, const String& body = "", String* out = nullptr);
+String num(float v, int d = 2);
 extern String code;
 void capService() {   // 뒤쪽 샘플이 다 모이면 꺼내서 올림 (한 번에 하나)
   for (auto& c : capQ) {
@@ -285,9 +285,9 @@ uint32_t nowEpoch() { time_t t = time(nullptr); return t > 1700000000 ? (uint32_
 String makeCode() { const char* A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; String c; for (int i = 0; i < 10; i++) c += A[esp_random() % 32]; return c; }
 String prettyCode() { return code.substring(0, 5) + "-" + code.substring(5); }
 void led(bool on) { digitalWrite(PIN_LED, on ? HIGH : LOW); }
-String num(float v, int d = 2) { return isnan(v) ? String("null") : String(v, d); }
+String num(float v, int d) { return isnan(v) ? String("null") : String(v, d); }
 
-int db(const char* method, const String& path, const String& body = "", String* out = nullptr) {
+int db(const char* method, const String& path, const String& body, String* out) {
   if (WiFi.status() != WL_CONNECTED) return -1;
   WiFiClientSecure c; c.setInsecure();  // 시제품: 인증서 확인 생략 (양산 전 루트 인증서 넣기)
   HTTPClient h; h.setTimeout(8000);
