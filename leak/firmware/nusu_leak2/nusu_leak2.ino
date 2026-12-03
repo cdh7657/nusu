@@ -1,5 +1,10 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3 (12/3 시험기 부품 확정 반영)
+   - 압력: 시험기는 ESP32-S3 내장 ADC(GPIO1)로 4,000회/초. ADS131M04는 국내 모듈이 없어 시험기에서 뺌(PRESS_ADC_INTERNAL 0이면 예전 코드)
+           압력센서 Seeed 114991178(0~12bar, 0.5~4.5V) → 10kΩ/20kΩ 분압(×2/3) → GPIO1
+   - 밸브: 국내 11번가 DC12V 3선식 전동볼밸브 + 2채널 릴레이(하이 트리거). 릴레이1(GPIO4)=닫힘 선, 릴레이2(GPIO5)=열림 선에 12V,
+           공통 선은 GND. 끝 접점 없음 → 시간 구동(vFb=0 기본, valveRunMs). 릴레이가 로우 트리거면 cfg vActLow=1
   LK-2.2 (12/1 확정 H·I·J② 반영)
    - 밸브: 12V 전동볼밸브 Tonhe A20 DN15(CR5-01). IN1 HIGH=닫힘, IN2 HIGH=열림. 끝 접점(열림 GPIO7·닫힘 GPIO8, 도달 시 LOW)까지 구동,
            10초 넘으면 멈추고 "밸브 고착" 알림, 끝 접점이 둘 다 떨어져 있으면 "중간 위치" 알림
@@ -49,6 +54,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <SPI.h>
+#include "esp_timer.h"
 #include <time.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -56,7 +62,7 @@
 #include "esp_sleep.h"
 #include "core.h"
 
-#define FW_VER "LK-2.2"
+#define FW_VER "LK-2.3"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -71,7 +77,10 @@ static const int PIN_TEMP = 15;
 // ---- 보정값 (서버 cfg 로 바꿀 수 있음) ----
 static float P_GAIN = 0.0f;     // bar / ADC 코드  (설치 때 0bar·기준압 두 점으로 맞춤, 0이면 아래 기본식)
 static float P_OFF = 0.0f;
-static float P_MAX = 10.0f;     // 센서 최대 압력(bar)
+static float P_MAX = 12.0f;     // 센서 최대 압력(bar) — Seeed 114991178 0~1.2MPa
+#define PRESS_ADC_INTERNAL 1      // 1: ESP32-S3 내장 ADC(시험기)  0: ADS131M04
+static const int PIN_PRESS = 1;   // 내장 ADC 입력(ADC1_CH0). ADC2는 와이파이와 겹쳐서 쓰지 않음
+static float P_DIV = 1.5f;        // 분압 10k/20k → 센서 전압 = ADC 전압 × 1.5
 static float VIN_MIN = 10.0f;   // 12V 입력이 이 밑으로 떨어지면 정전으로 봄
 static float VIN_DIV = 5.545f;  // 입력 분압비(100k/22k → 12V가 약 2.2V)
 static uint8_t MB_ID = 1;       // 유량계 Modbus 주소
@@ -85,7 +94,8 @@ static uint16_t VALVE_TIMEOUT_MS = 10000; // 끝 접점이 이 안에 안 오면
 static uint16_t VALVE_RUN_MS = 6000;      // 끝 접점을 안 쓸 때(cfg vFb=0) 전기를 주는 시간: 정격 5초 + 여유
 static uint16_t VALVE_SETTLE_MS = 1500;   // 다 돈 뒤 압력이 가라앉을 때까지 파형 무시
 static uint16_t VALVE_MA = 500;           // 정격 전류(mA, 공개 사양). 기록용 — 전류 제한은 DRV8871 ILIM 62kΩ(약 1A)
-static bool     V_FB = true;              // 끝 접점 사용
+static bool     V_FB = false;             // 끝 접점 사용 (국내 3선식 밸브는 끝 접점 없음 → 시간 구동)
+static bool     V_ACT_LOW = false;        // 릴레이 모듈이 로우 트리거면 1
 static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘이 반대면 1
 static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
 static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
@@ -99,7 +109,9 @@ String code, wSsid, wPass;
 bool portal = false; uint32_t portalUntil = 0;
 
 // ---------------- 압력 4,000회/초 (ADS131M04) → 판정은 4개 평균 1,000회/초 ----------------
+#if !PRESS_ADC_INTERNAL
 SPIClass spiAdc(FSPI);
+#endif
 volatile float pFast = 0;            // 최근 압력(bar)
 volatile double pAcc = 0; volatile uint32_t pAccN = 0;
 static const int SNIP = 300;         // 알림 때 올릴 파형: 최근 3초, 100Hz
@@ -113,6 +125,7 @@ static const int RING = 40000;     // 10초 (전동볼밸브가 3~5초 돌기 �
 int16_t ring[RING]; volatile uint32_t ringN = 0;   // 지금까지 쓴 개수
 static const int FS_RAW = 4000;
 
+#if !PRESS_ADC_INTERNAL
 uint16_t adcXfer16(uint16_t cmd) {  // 24비트 워드 6개 프레임: 첫 워드에 명령, 응답은 다음 프레임 첫 워드
   digitalWrite(PIN_CS, LOW);
   uint32_t w0 = spiAdc.transfer16(cmd); spiAdc.transfer(0);
@@ -144,7 +157,22 @@ float codeToBar(int32_t c) {
   return (v - 0.5f) / 4.0f * P_MAX;
 }
 
+#endif
+
+#if PRESS_ADC_INTERNAL
+// 내장 ADC: 0.25ms 타이머가 압력 작업을 깨움 → 4,000회/초
+float codeToBar(int32_t mv) {
+  if (P_GAIN != 0) return mv * P_GAIN + P_OFF;
+  float v = mv / 1000.0f * P_DIV;            // 센서 출력 전압
+  return (v - 0.5f) / 4.0f * P_MAX;
+}
+esp_timer_handle_t adcTimer = nullptr;
+void adcTick(void*) { if (adcTask) xTaskNotifyGive(adcTask); }
+int32_t adcReadCh0() { return analogReadMilliVolts(PIN_PRESS); }
+#else
 void IRAM_ATTR onDrdy() { BaseType_t w = pdFALSE; if (adcTask) vTaskNotifyGiveFromISR(adcTask, &w); if (w) portYIELD_FROM_ISR(); }
+
+#endif
 
 void adcLoop(void*) {
   uint32_t n = 0; float dec = 0; int decN = 0; float a4 = 0; int n4 = 0;
@@ -171,6 +199,14 @@ void adcLoop(void*) {
 }
 
 void adcBegin() {
+#if PRESS_ADC_INTERNAL
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_PRESS, ADC_11db);   // 약 0~3.1V
+  xTaskCreatePinnedToCore(adcLoop, "adc", 4096, nullptr, 5, &adcTask, 0);
+  esp_timer_create_args_t ta = {}; ta.callback = adcTick; ta.name = "adc";
+  esp_timer_create(&ta, &adcTimer);
+  esp_timer_start_periodic(adcTimer, 250);        // 250µs = 4,000회/초
+#else
   pinMode(PIN_CS, OUTPUT); digitalWrite(PIN_CS, HIGH);
   pinMode(PIN_SYNC, OUTPUT); digitalWrite(PIN_SYNC, LOW); delay(2); digitalWrite(PIN_SYNC, HIGH); delay(5);  // 리셋
   spiAdc.begin(PIN_SCLK, PIN_MISO, PIN_MOSI, PIN_CS);
@@ -183,6 +219,7 @@ void adcBegin() {
   pinMode(PIN_DRDY, INPUT_PULLUP);
   xTaskCreatePinnedToCore(adcLoop, "adc", 4096, nullptr, 5, &adcTask, 0);
   attachInterrupt(digitalPinToInterrupt(PIN_DRDY), onDrdy, FALLING);
+#endif
 }
 
 float takeP() {  // 1초 평균
@@ -225,10 +262,11 @@ void capRequest(const char*, uint32_t, uint16_t, uint16_t, uint8_t, uint32_t, bo
 void sendAlert(uint8_t a, uint32_t t, float info);
 bool fbOpen() { return digitalRead(PIN_FB_OPEN) == LOW; }
 bool fbClosed() { return digitalRead(PIN_FB_CLOSED) == LOW; }
-void valveCoast() { digitalWrite(PIN_V1, LOW); digitalWrite(PIN_V2, LOW); }
+void vOut(int pin, bool on) { digitalWrite(pin, (on != V_ACT_LOW) ? HIGH : LOW); }
+void valveCoast() { vOut(PIN_V1, false); vOut(PIN_V2, false); }
 void valveDrive(bool open) {
   bool in2 = open != V_SWAP;      // 기본: 열림 = IN2 HIGH, 닫힘 = IN1 HIGH
-  digitalWrite(PIN_V1, in2 ? LOW : HIGH); digitalWrite(PIN_V2, in2 ? HIGH : LOW);
+  vOut(PIN_V1, !in2); vOut(PIN_V2, in2);   // 릴레이: 한쪽 선에만 12V
 }
 void valveCmd(bool open) {
   if (vMoving && vDir == open) return;                 // 같은 방향으로 이미 도는 중
@@ -455,10 +493,11 @@ void pullCfg() {
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
   VALVE_SETTLE_MS = jnum(js, "valveSettleMs", VALVE_SETTLE_MS); VALVE_MA = jnum(js, "valveMa", VALVE_MA);
   V_FB = jnum(js, "vFb", V_FB) != 0; V_SWAP = jnum(js, "vSwap", V_SWAP) != 0;
+  { bool al = jnum(js, "vActLow", V_ACT_LOW) != 0; if (al != V_ACT_LOW) { V_ACT_LOW = al; nv.putBool("vActLow", al); valveCoast(); } }
   VIN_MIN = jnum(js, "vinMin", VIN_MIN); VIN_DIV = jnum(js, "vinDiv", VIN_DIV);
   // 켜질 때 밸브를 움직이는 데 필요한 값은 저장(서버 연결 전에도 씀). 같으면 쓰지 않음
   if (nv.getBool("vSwap", false) != V_SWAP) nv.putBool("vSwap", V_SWAP);
-  if (nv.getBool("vFb", true) != V_FB) nv.putBool("vFb", V_FB);
+  if (nv.getBool("vFb", false) != V_FB) nv.putBool("vFb", V_FB);
   if (nv.getFloat("vinMin", 10.0f) != VIN_MIN) nv.putFloat("vinMin", VIN_MIN);
   if (nv.getFloat("vinDiv", 5.545f) != VIN_DIV) nv.putFloat("vinDiv", VIN_DIV);
   // J② 시험 일정
@@ -587,7 +626,8 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT); led(false);
   pinMode(PIN_BTN, INPUT_PULLUP);
-  pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); digitalWrite(PIN_V1, LOW); digitalWrite(PIN_V2, LOW);
+  V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW);
+  valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호)
   pinMode(PIN_DE, OUTPUT); digitalWrite(PIN_DE, LOW);
   pinMode(PIN_FB_OPEN, INPUT_PULLUP); pinMode(PIN_FB_CLOSED, INPUT_PULLUP);
   analogReadResolution(12);
