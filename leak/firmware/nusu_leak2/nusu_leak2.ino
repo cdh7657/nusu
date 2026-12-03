@@ -2,7 +2,7 @@
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
   LK-2.3 (12/3 시험기 부품 확정 반영)
    - 압력: 시험기는 ESP32-S3 내장 ADC(GPIO1)로 4,000회/초. ADS131M04는 국내 모듈이 없어 시험기에서 뺌(PRESS_ADC_INTERNAL 0이면 예전 코드)
-           압력센서 Seeed 114991178(0~12bar, 0.5~4.5V) → 10kΩ/20kΩ 분압(×2/3) → GPIO1
+           압력센서(1호기 보유분, 0.5~4.5V, 최대 압력은 cfg pMax) → 4.7kΩ/10kΩ 분압 → GPIO1
    - 밸브: 국내 11번가 DC12V 3선식 전동볼밸브 + 2채널 릴레이(하이 트리거). 릴레이1(GPIO4)=닫힘 선, 릴레이2(GPIO5)=열림 선에 12V,
            공통 선은 GND. 끝 접점 없음 → 시간 구동(vFb=0 기본, valveRunMs). 릴레이가 로우 트리거면 cfg vActLow=1
   LK-2.2 (12/1 확정 H·I·J② 반영)
@@ -77,10 +77,10 @@ static const int PIN_TEMP = 15;
 // ---- 보정값 (서버 cfg 로 바꿀 수 있음) ----
 static float P_GAIN = 0.0f;     // bar / ADC 코드  (설치 때 0bar·기준압 두 점으로 맞춤, 0이면 아래 기본식)
 static float P_OFF = 0.0f;
-static float P_MAX = 12.0f;     // 센서 최대 압력(bar) — Seeed 114991178 0~1.2MPa
+static float P_MAX = 12.0f;     // 센서 최대 압력(bar) — 보유 센서 라벨 값으로 cfg pMax 설정
 #define PRESS_ADC_INTERNAL 1      // 1: ESP32-S3 내장 ADC(시험기)  0: ADS131M04
 static const int PIN_PRESS = 1;   // 내장 ADC 입력(ADC1_CH0). ADC2는 와이파이와 겹쳐서 쓰지 않음
-static float P_DIV = 1.5f;        // 분압 10k/20k → 센서 전압 = ADC 전압 × 1.5
+static float P_DIV = 1.47f;       // 분압 4.7k(위)/10k(아래, 1호기 보유 저항) → 센서 전압 = ADC 전압 × 1.47
 static float VIN_MIN = 10.0f;   // 12V 입력이 이 밑으로 떨어지면 정전으로 봄
 static float VIN_DIV = 5.545f;  // 입력 분압비(100k/22k → 12V가 약 2.2V)
 static uint8_t MB_ID = 1;       // 유량계 Modbus 주소
