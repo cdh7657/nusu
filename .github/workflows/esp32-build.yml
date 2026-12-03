@@ -1,0 +1,56 @@
+# 누수감지기 펌웨어 자동 컴파일 (GitHub 서버에서 ESP32-S3용으로 빌드만 함, 부품·PC 불필요)
+name: ESP32 빌드 확인
+
+on:
+  push:
+    paths:
+      - "leak/firmware/**"
+      - ".github/workflows/esp32-build.yml"
+  pull_request:
+    paths:
+      - "leak/firmware/**"
+      - ".github/workflows/esp32-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: LK-2.1 (nusu_leak2) ESP32-S3
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: ESP32 보드 패키지·라이브러리 설치
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install OneWire DallasTemperature
+          arduino-cli core list
+
+      - name: 컴파일 (아두이노 IDE와 같은 방식)
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32s3 --warnings default \
+            leak/firmware/nusu_leak2 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: 결과 요약
+        if: always()
+        run: |
+          {
+            echo "## ESP32-S3 빌드 결과 (LK-2.1)"
+            echo
+            if grep -q "Sketch uses" build.log; then
+              echo "✅ 컴파일 성공"
+              echo
+              grep -E "Sketch uses|Global variables" build.log
+            else
+              echo "❌ 컴파일 실패 — 오류 줄"
+              echo
+              echo '```'
+              grep -E "error|Error" build.log | head -40
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

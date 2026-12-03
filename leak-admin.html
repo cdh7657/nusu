@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>누수알림기 관리</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="leak/icon.png"><link rel="apple-touch-icon" href="leak/icon.png">
+<link rel="manifest" href="data:application/manifest+json,%7B%22name%22%3A%22%EB%88%84%EC%88%98%EC%95%8C%EB%A6%BC%EA%B8%B0%20%EA%B4%80%EB%A6%AC%22%2C%22short_name%22%3A%22%EB%88%84%EC%88%98%EA%B4%80%EB%A6%AC%22%2C%22start_url%22%3A%22https%3A%2F%2Fcdh7657.github.io%2Fnusu%2Fleak-admin.html%22%2C%22scope%22%3A%22https%3A%2F%2Fcdh7657.github.io%2Fnusu%2F%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%23f7f0e1%22%2C%22theme_color%22%3A%22%2333261a%22%2C%22icons%22%3A%5B%7B%22src%22%3A%22https%3A%2F%2Fcdh7657.github.io%2Fnusu%2Fleak%2Ficon.png%22%2C%22sizes%22%3A%22192x192%22%2C%22type%22%3A%22image%2Fpng%22%7D%5D%7D">
+<style>
+:root{--bg:#f7f0e1;--card:#fffdf8;--ink:#33261a;--muted:#7a6a58;--line:#e4d6b8;--hot:#c4571f;--ok:#2d6a3e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Noto Sans KR",sans-serif}
+.w{max-width:560px;margin:0 auto;padding:16px 14px 60px}h1{font-size:21px;margin:6px 0 12px}h2{font-size:18px;margin:16px 0 8px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}.s{color:var(--muted);font-size:14px}
+.dev{cursor:pointer}.dev b{font-size:17px}.tag{font-size:13px;font-weight:800;padding:3px 9px;border-radius:99px;background:var(--line);white-space:nowrap}
+.tag.hot{background:var(--hot);color:#fff}.tag.ok{background:var(--ok);color:#fff}
+input,select,button{font:inherit;padding:12px;border-radius:12px;border:1.5px solid var(--line);width:100%;margin:5px 0}
+button{background:var(--ink);color:var(--bg);font-weight:700;border:0;cursor:pointer}button.g{background:transparent;color:var(--ink);border:1.5px solid var(--ink)}
+a.tel{color:var(--hot);font-weight:800}svg{width:100%;height:110px}.al{border-top:1px solid var(--line);padding:6px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+</style></head><body><div class="w" id="app"></div>
+<script>
+(function(){"use strict";
+var API="https://asia-southeast1-daewon-booking.cloudfunctions.net/leakAdmin";
+var WEB={apiKey:"AIzaSyB8NWjchZimJNbX1Nn_bNcIW234afMWDeE",authDomain:"daewon-booking.firebaseapp.com",projectId:"daewon-booking",storageBucket:"daewon-booking.firebasestorage.app",messagingSenderId:"295193453425",appId:"1:295193453425:web:86f0e1a695af830ab14cd0"};
+var DB_URL="https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
+var $=function(s){return document.querySelector(s);},app=$("#app");
+var esc=function(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});};
+var K="";try{K=localStorage.getItem("lk_admin_key")||"";}catch(e){}
+var T={drip:"미세 누수 의심(톱니)",decay:"미세 누수 의심(압력 하강)",flow:"계속 흐름(누수·터짐·틀어둠)",offline:"연결 끊김",
+  burst:"큰 흐름·파손 의심",unexplained:"설명 안 되는 흐름",residual:"잠근 뒤 남은 흐름",continuous:"장시간 흐름",away_use:"집 비움 중 사용",hold_leak:"압력시험 누수",closed_drop:"잠금 중 압력 하강",protect:"응답 없어 잠금",valve_fault:"밸브 이상",night_flow:"새벽 미세 흐름",sensor:"센서 이상",
+  cold:"배관 저온",trickle_stop:"틀어둔 물 멈춤",freeze_risk:"동파 주의(예보)",press_rise:"잠금 중 압력 상승",temp_unsure:"온도로 판정 보류"};
+var now=function(){return Math.floor(Date.now()/1000);};
+var ago=function(t){if(!t)return "기록 없음";var d=now()-t;if(d<120)return "방금";if(d<3600)return Math.floor(d/60)+"분 전";if(d<86400)return Math.floor(d/3600)+"시간 전";return Math.floor(d/86400)+"일 전";};
+var when=function(t){return t?new Date(t*1000).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";};
+function api(q,body){return fetch(API+"?k="+encodeURIComponent(K)+"&"+q,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{cache:"no-store"}).then(function(r){if(r.status===403)throw "key";if(!r.ok)throw r.status;return r.json();});}
+
+function login(err){app.innerHTML='<h1>누수알림기 관리</h1><div class="c"><p>관리 키를 넣어 주세요. (Firebase 콘솔 → 데이터베이스 → leakAdmin/key 에 넣어 둔 값)</p><input id="k" type="password" autocomplete="off"><button id="go">들어가기</button>'+(err?'<p class="s" style="color:var(--hot)">'+esc(err)+'</p>':'')+'</div>';
+  $("#go").onclick=function(){K=$("#k").value.trim();try{localStorage.setItem("lk_admin_key",K);}catch(e){}list();};}
+
+function list(){app.innerHTML='<h1>누수알림기 관리</h1><p class="s">불러오는 중…</p>';
+  api("op=list").then(function(idx){var L=Object.keys(idx).map(function(k){var v=idx[k];v.code=k;return v;}).sort(function(a,b){return ((b.last&&b.last.t)||0)-((a.last&&a.last.t)||0);});
+    var h='<div class="row"><h1>누수알림기 관리</h1><button class="g" id="rf" style="width:auto">새로고침</button></div>'
+     +'<div class="grid"><button id="push">이 폰으로 알림 받기</button><button class="g" id="out">관리 키 바꾸기</button></div>';
+    if(!L.length)h+='<div class="c">연결된 장치가 없어요.</div>';
+    L.forEach(function(v){var off=!v.seen||now()-v.seen>90*60,al=v.last&&now()-v.last.t<3*86400&&v.last.type!=="offline";
+      h+='<div class="c dev" data-d="'+esc(v.code)+'"><div class="row"><b>'+esc(v.name||"(이름 없음)")+' · '+esc(v.house||"")+'</b><span class="tag '+(off||al?"hot":"ok")+'">'+(off?"끊김":al?(v.last.learning?"학습 알림":"알림"):"정상")+'</span></div>'
+       +'<div class="s">'+esc(v.addr||"")+'</div><div class="s">마지막 연결 '+esc(ago(v.seen))+(v.last?' · 최근 '+esc(T[v.last.type]||v.last.type)+' '+esc(when(v.last.t)):'')+' · '+(v.mode==="basic"?"감압밸브 없음":"감압밸브+탱크")+'</div></div>';});
+    app.innerHTML=h;
+    [].forEach.call(document.querySelectorAll(".dev"),function(e){e.onclick=function(){dev(e.dataset.d);};});
+    $("#rf").onclick=list;$("#out").onclick=function(){login("");};$("#push").onclick=push;})
+  .catch(function(e){login(e==="key"?"관리 키가 맞지 않아요.":"불러오지 못했어요. (알림 서버를 올렸는지 확인) "+e);});}
+
+function chart(hist){var ks=Object.keys(hist||{}).sort();if(ks.length<2)return '<p class="s">아직 1시간 기록이 부족해요.</p>';
+  var H=ks.map(function(k){return hist[k];}),mn=Math.min.apply(null,H.map(function(x){return x.mn;})),mx=Math.max.apply(null,H.map(function(x){return x.mx;}));if(mx-mn<0.3)mn=mx-0.3;
+  var X=function(i){return (i/(ks.length-1)*300).toFixed(1);},Y=function(p){return (100-(p-mn)/(mx-mn)*92).toFixed(1);};
+  var band=H.map(function(x,i){return '<line x1="'+X(i)+'" x2="'+X(i)+'" y1="'+Y(x.mx)+'" y2="'+Y(x.mn)+'" stroke="#c9b48a" stroke-width="4"/>';}).join("");
+  var avg='<polyline fill="none" stroke="#33261a" stroke-width="2" points="'+H.map(function(x,i){return X(i)+","+Y(x.av);}).join(" ")+'"/>';
+  var rf=H.map(function(x,i){return x.rf?'<circle cx="'+X(i)+'" cy="104" r="'+Math.min(5,1+x.rf/10)+'" fill="#c4571f"/>':"";}).join("");
+  return '<svg viewBox="0 0 300 110">'+band+avg+rf+'</svg><p class="s">최근 '+ks.length+'시간 · 막대 = 시간별 최저~최고, 선 = 평균, 아래 주황 점 = 톱니(감압밸브 채움) 횟수 · '+mn.toFixed(2)+'~'+mx.toFixed(2)+' bar</p>';}
+
+function dev(code){app.innerHTML='<p class="s">불러오는 중…</p>';
+  api("op=dev&dev="+code).then(function(d){if((d.st||{}).kind==="v2")return dev2(code,d);var o=d.owner||{},st=d.st||{},cf=d.cfg||{};
+    var A=Object.keys(d.alerts||{}).map(function(k){var a=d.alerts[k];a.id=k;return a;}).sort(function(a,b){return b.t-a.t;});
+    var h='<button class="g" id="bk" style="width:auto">← 목록</button><h1>'+esc(o.name||"")+' · '+esc(o.house||"")+'</h1>'
+     +'<div class="c"><div>'+esc((o.addr||"")+" "+(o.addr2||""))+'</div><div><a class="tel" href="tel:'+esc(o.phone||"")+'">'+esc(o.phone||"")+' 전화</a></div><div class="s">장치 코드 '+esc(code.slice(0,5)+"-"+code.slice(5))+' · '+esc(st.fw||"")+' · 와이파이 '+esc(st.rssi||"")+'dBm</div></div>'
+     +'<div class="c"><div class="row"><b>지금 '+(st.p!=null?(+st.p).toFixed(2):"-")+' bar</b><span class="s">정지 압력 '+(st.base!=null?(+st.base).toFixed(2):"-")+' · '+esc(ago(st.t))+'</span></div>'+chart(d.hist)+'</div>'
+     +'<h2>최근 알림</h2><div class="c">'+(A.length?A.map(function(a){return '<div class="al"><b>'+esc(T[a.type]||a.type)+'</b>'+(a.learning?' <span class="tag">학습 중</span>':'')+'<div class="s">'+esc(when(a.t))+(a.p!=null?' · '+(+a.p).toFixed(2)+' bar':'')+(a.period?' · 톱니 '+Math.round(a.period)+'초':'')+(a.ack?' · 고객 응답: '+esc({use:"쓰는 중",test:"잠금 테스트",book:"접수"}[a.ack]||a.ack):' · 고객 미확인')+(a.test?' · 테스트 '+esc(a.test.res)+' ('+(+a.test.p0).toFixed(2)+'→'+(+a.test.p1).toFixed(2)+')':'')+'</div></div>';}).join(""):'<p class="s">알림 없음</p>')+'</div>'
+     +'<h2>설정</h2><div class="c"><div class="grid"><label>설치 방식<select id="m"><option value="prv"'+(cf.mode!=="basic"?" selected":"")+'>감압밸브+탱크</option><option value="basic"'+(cf.mode==="basic"?" selected":"")+'>감압밸브 없음</option></select></label>'
+     +'<label>학습 끝<input id="lu" type="date" value="'+(cf.learnUntil?new Date(cf.learnUntil*1000).toISOString().slice(0,10):"")+'"></label>'
+     +'<label>톱니 기준(bar)<input id="rb" type="number" step="0.01" value="'+(cf.riseBar||0.06)+'"></label><label>흐름 기준(bar)<input id="fb" type="number" step="0.01" value="'+(cf.flowBar||(cf.mode==="basic"?0.1:0.08))+'"></label>'
+     +'<label>흐름 시간(분)<input id="fm" type="number" step="5" value="'+(cf.flowMin||60)+'"></label></div><button id="sv">설정 저장</button><p class="s">장치는 1시간 안에 새 설정을 받아요.</p></div>';
+    app.innerHTML=h;$("#bk").onclick=list;
+    $("#sv").onclick=function(){var b={mode:$("#m").value,riseBar:+$("#rb").value,flowBar:+$("#fb").value,flowMin:+$("#fm").value};var lu=$("#lu").value;if(lu)b.learnUntil=Math.floor(new Date(lu+"T00:00:00+09:00").getTime()/1000);
+      api("op=cfg&dev="+code,b).then(function(){alert("저장했어요");}).catch(function(e){alert("저장 실패 "+e);});};})
+  .catch(function(e){if(e==="key")login("관리 키가 맞지 않아요.");else{app.innerHTML='<p>불러오지 못했어요 ('+esc(e)+')</p><button id="bk">← 목록</button>';$("#bk").onclick=list;}});}
+
+/* ---------- v2 (보일러실 밸브형, LK-2.1) ---------- */
+var ST2={open:"열림",hold:"잠그고 압력 확인 중",closed_ok:"잠금 · 새지 않음 확인",leak_held:"누수로 잠가 둠",override:"열림(고객이 엶)"};
+var RES={leak:"누수 맞음",fixture:"기구 샘(변기·수전)",use:"고객 사용(누수 아님)",noleak:"이상 없음",unknown:"모름"};
+var PLACE=["주방","욕실1","욕실2","세탁실","보일러실","거실·방","마당·외부 노출","땅속(계량기~집)","기타"];
+var PIPES=["PE","PB","XL","동관","강관","스텐","기타"];
+function opts(L,v){return L.map(function(x){return '<option'+(x===v?" selected":"")+'>'+esc(x)+'</option>';}).join("");}
+function n1(v,d){return v==null?"-":(+v).toFixed(d==null?1:d);}
+function dev2(code,d){var o=d.owner||{},st=d.st||{},cf=d.cfg||{},mp=d.map||{},tr=d.truth||{},wx=d.wx||{},wf=d.wf||{};
+  var A=Object.keys(d.alerts||{}).map(function(k){var a=d.alerts[k];a.id=k;return a;}).sort(function(a,b){return b.t-a.t;});
+  var W=Object.keys(wf).map(function(k){return wf[k];}),wc={};W.forEach(function(w){wc[w.kind]=(wc[w.kind]||0)+1;});
+  var h='<button class="g" id="bk" style="width:auto">← 목록</button><h1>'+esc(o.name||"")+' · '+esc(o.house||"")+'</h1>'
+   +'<div class="c"><div>'+esc((o.addr||"")+" "+(o.addr2||""))+'</div><div><a class="tel" href="tel:'+esc(o.phone||"")+'">'+esc(o.phone||"")+' 전화</a></div><div class="s">장치 코드 '+esc(code.slice(0,5)+"-"+code.slice(5))+' · '+esc(st.fw||"")+' · 와이파이 '+esc(st.rssi||"")+'dBm · '+esc(ago(st.t))+'</div></div>'
+   +'<div class="c"><div class="row"><b>밸브 '+esc(ST2[st.st]||st.st||"-")+'</b><span class="tag '+(st.st==="leak_held"?"hot":"ok")+'">'+(st.valve==="closed"?"잠김":"열림")+'</span></div>'
+   +'<div class="s">압력 '+n1(st.p,2)+' bar · 유량 '+n1(st.q)+' L/분 · 마지막 사용 '+esc(ago(st.lastUse))+(st.away?' · 집 비움':'')+(st.trickle?' · 물 틀어둠':'')+'</div>'
+   +'<div class="s">배관 온도 냉수 '+n1(st.tc)+'℃ · 온수 '+n1(st.th)+'℃ (센서 '+(st.tN||0)+'개) · 온도 계수 냉 '+n1(st.k1,3)+' · 온 '+n1(st.k2,3)+' bar/℃ ('+(st.kn||0)+'구간 배움'+((st.kn||0)<(cf.kMinWin||3)?', 아직 보정 안 함':'')+')</div>'
+   +'<div class="s">바깥 '+(wx.now!=null?n1(wx.now)+'℃, 12시간 최저 '+n1(wx.min12)+'℃ · '+esc(ago(wx.at)):'예보 없음 (배관 지도에 위치를 넣어야 받아요)')+'</div></div>'
+   +'<h2>최근 알림 · 출동 결과</h2><div class="c">'+(A.length?A.map(function(a){var r=tr[a.id];
+      return '<div class="al"><div class="row"><b>'+esc(T[a.type]||a.type)+'</b>'+(a.adm?'<span class="tag">관리자만</span>':'')+'</div><div class="s">'+esc(when(a.t))+(a.p!=null?' · '+n1(a.p,2)+' bar':'')+(a.q!=null?' · '+n1(a.q)+' L/분':'')+(a.tc!=null?' · 배관 '+n1(a.tc)+'℃':'')+(a.info!=null?' · 값 '+n1(a.info,3):'')+'</div>'
+       +(r?'<div class="s">✅ 결과: <b>'+esc(RES[r.result]||r.result)+'</b>'+(r.place?' · '+esc(r.place):'')+(r.where?' '+esc(r.where):'')+(r.distM!=null?' · 장치에서 '+r.distM+'m':'')+(r.pipe?' · '+esc(r.pipe):'')+(r.lpm!=null?' · 분당 '+r.lpm+'L':'')+(r.memo?' · '+esc(r.memo):'')+'</div>'
+          :'<button class="g tr" data-a="'+esc(a.id)+'" style="padding:8px">출동 결과 기록</button>')+'</div>';}).join(""):'<p class="s">알림 없음</p>')+'</div>'
+   +'<h2>배관 지도 (설치 때)</h2><div class="c" id="map"></div>'
+   +'<h2>플로우시스템 자료</h2><div class="c"><div class="s">저장된 파형 최근 '+W.length+'개 · 밸브 잠금 '+(wc.valve_close||0)+' · 밸브 열림 '+(wc.valve_open||0)+' · 수전 열림 '+(wc.open||0)+' · 닫힘 '+(wc.close||0)+' · 계단형 '+(wc.step||0)+' · 보관 표시 '+W.filter(function(w){return w.keep;}).length+'</div><p class="s">30일 지나면 지워져요. 출동 결과를 기록한 알림 앞뒤 파형은 보관돼요.</p></div>'
+   +'<h2>설정</h2><div class="c"><div class="grid">'
+   +'<label>동파 주의 알림<select id="fw"><option value="1"'+(cf.freezeWarn!==false?" selected":"")+'>켬</option><option value="0"'+(cf.freezeWarn===false?" selected":"")+'>끔</option></select></label>'
+   +'<label>동파 주의 기준(℃)<input id="fc" type="number" step="1" value="'+(cf.freezeWarnC!=null?cf.freezeWarnC:-8)+'"></label>'
+   +'<label>저온 알림(℃)<input id="cc" type="number" step="0.5" value="'+(cf.coldC!=null?cf.coldC:3)+'"></label>'
+   +'<label>온도센서 냉·온 바꿈<select id="ts"><option value="0"'+(!cf.tSwap?" selected":"")+'>그대로</option><option value="1"'+(cf.tSwap?" selected":"")+'>바꿈</option></select></label>'
+   +'<label>밸브 파형/일<input id="wv" type="number" step="1" value="'+(cf.wfValveDay!=null?cf.wfValveDay:20)+'"></label>'
+   +'<label>수전 파형/일<input id="ws" type="number" step="1" value="'+(cf.wfSigDay!=null?cf.wfSigDay:30)+'"></label></div>'
+   +'<button id="sv">설정 저장</button><button class="g" id="kr">온도 계수 다시 배우기 (배관·센서 위치 바꿨을 때)</button><p class="s">장치는 1시간 안에 새 설정을 받아요.</p></div>';
+  app.innerHTML=h;$("#bk").onclick=list;
+  mapForm(code,mp);
+  [].forEach.call(document.querySelectorAll(".tr"),function(e){e.onclick=function(){truthForm(code,e);};});
+  $("#sv").onclick=function(){var b={freezeWarn:$("#fw").value==="1",freezeWarnC:+$("#fc").value,coldC:+$("#cc").value,tSwap:+$("#ts").value,wfValveDay:+$("#wv").value,wfSigDay:+$("#ws").value};
+    api("op=cfg&dev="+code,b).then(function(){alert("저장했어요");}).catch(function(e){alert("저장 실패 "+e);});};
+  $("#kr").onclick=function(){if(!confirm("배운 온도 계수를 지우고 다시 배울까요?"))return;api("op=cfg&dev="+code,{kReset:1}).then(function(){alert("1시간 안에 장치가 다시 배우기 시작해요");}).catch(function(e){alert("실패 "+e);});};}
+
+function truthForm(code,btn){var aid=btn.dataset.a,box=document.createElement("div");
+  box.innerHTML='<div class="grid"><label>결과<select class="r">'+Object.keys(RES).map(function(k){return '<option value="'+k+'">'+esc(RES[k])+'</option>';}).join("")+'</select></label>'
+   +'<label>위치<select class="pl"><option></option>'+opts(PLACE)+'</select></label>'
+   +'<label>세부(벽·바닥·천장·노출·기구)<input class="wh"></label><label>장치에서 거리(m, 배관 따라)<input class="dm" type="number" step="0.5"></label>'
+   +'<label>관 종류<select class="pp"><option></option>'+opts(PIPES)+'</select></label><label>새는 양(L/분, 어림)<input class="lp" type="number" step="0.1"></label>'
+   +'<label>깊이·높이<input class="dp" placeholder="바닥 아래 30cm 등"></label><label>기록한 사람<input class="by"></label></div>'
+   +'<input class="me" placeholder="메모 (찾은 방법, 공사 내용)"><button class="sv">결과 저장</button>';
+  btn.replaceWith(box);
+  box.querySelector(".sv").onclick=function(){var q=function(c){return box.querySelector(c).value;},num=function(c){var v=q(c);return v===""?null:+v;};
+    api("op=truth&dev="+code,{aid:aid,result:q(".r"),place:q(".pl"),where:q(".wh"),distM:num(".dm"),pipe:q(".pp"),lpm:num(".lp"),depth:q(".dp"),by:q(".by"),memo:q(".me")})
+    .then(function(r){alert("저장했어요 · 앞뒤 파형 "+r.kept+"개 보관");dev(code);}).catch(function(e){alert("저장 실패 "+e);});};}
+
+function mapForm(code,mp){var el=$("#map"),loc=mp.loc||{},B=(mp.branches&&mp.branches.length?mp.branches:[{name:"주방"},{name:"욕실1"},{name:"보일러실"}]);
+  var row=function(x){x=x||{};return '<div class="br c" style="padding:8px"><div class="grid"><input class="bn" placeholder="분기 이름" value="'+esc(x.name||"")+'"><input class="bd" type="number" step="0.5" placeholder="장치에서 거리 m" value="'+(x.distM!=null?x.distM:"")+'">'
+    +'<select class="bp"><option value="">관 종류</option>'+opts(PIPES,x.pipe)+'</select><input class="bf" placeholder="달린 기구(변기·세면대…)" value="'+esc(x.fixtures||"")+'"></div><label class="s"><input class="bb" type="checkbox" style="width:auto"'+(x.buried?" checked":"")+'> 바닥·벽 속 매립</label></div>';};
+  el.innerHTML='<div class="grid"><label>위도<input id="la" type="number" step="0.0001" value="'+(loc.lat!=null?loc.lat:"")+'"></label><label>경도<input id="lo" type="number" step="0.0001" value="'+(loc.lon!=null?loc.lon:"")+'"></label></div>'
+   +'<button class="g" id="gps">지금 이 자리 위치 넣기</button>'
+   +'<div class="grid"><label>메인 관 종류<select id="mpp"><option value=""></option>'+opts(PIPES,mp.mainPipe)+'</select></label><label>계량기~집 거리(m)<input id="m2h" type="number" step="1" value="'+(mp.meterToHouseM!=null?mp.meterToHouseM:"")+'"></label>'
+   +'<label>온수<select id="ht"><option value=""></option>'+opts(["가스보일러 직수","기름보일러 직수","전기온수기(저장식)","가스온수기","온수기 없음"],mp.heater)+'</select></label>'
+   +'<label class="s" style="align-self:end"><input id="fbv" type="checkbox" style="width:auto"'+(mp.fillBeforeValve!==false?" checked":"")+'> 보일러 보충수는 밸브 앞에서 분기</label>'
+   +'<label>냉수 온도센서 자리<input id="tcp" value="'+esc(mp.tcPlace||"밸브 뒤 배관")+'"></label><label>온수 온도센서 자리<input id="thp" value="'+esc(mp.thPlace||"온수기 출구 배관")+'"></label></div>'
+   +'<b>분기</b><div id="brs">'+B.map(row).join("")+'</div><button class="g" id="addb">분기 추가</button>'
+   +'<input id="mme" placeholder="메모 (특이 배관, 마당 수전 위치 등)" value="'+esc(mp.memo||"")+'"><button id="msv">배관 지도 저장</button>'+(mp.at?'<p class="s">마지막 저장 '+esc(when(mp.at))+'</p>':'');
+  $("#addb").onclick=function(){$("#brs").insertAdjacentHTML("beforeend",row());};
+  $("#gps").onclick=function(){if(!navigator.geolocation){alert("위치를 못 가져와요");return;}navigator.geolocation.getCurrentPosition(function(p){$("#la").value=p.coords.latitude.toFixed(5);$("#lo").value=p.coords.longitude.toFixed(5);},function(){alert("위치 권한을 허용해 주세요");},{enableHighAccuracy:true,timeout:15000});};
+  $("#msv").onclick=function(){var nv=function(v){return v===""?null:+v;};
+    var br=[].map.call(document.querySelectorAll(".br"),function(e){var q=function(c){return e.querySelector(c);};return {name:q(".bn").value,distM:nv(q(".bd").value),pipe:q(".bp").value,fixtures:q(".bf").value,buried:q(".bb").checked};}).filter(function(x){return x.name;});
+    api("op=map&dev="+code,{map:{lat:nv($("#la").value),lon:nv($("#lo").value),mainPipe:$("#mpp").value,meterToHouseM:nv($("#m2h").value),heater:$("#ht").value,fillBeforeValve:$("#fbv").checked,tcPlace:$("#tcp").value,thPlace:$("#thp").value,branches:br,memo:$("#mme").value}})
+    .then(function(){alert("저장했어요");}).catch(function(e){alert("저장 실패 "+e);});};}
+
+function push(){var b=$("#push");b.disabled=true;b.textContent="켜는 중…";
+  if(!("serviceWorker" in navigator)||!window.Notification){alert("이 브라우저는 알림을 못 받아요. 크롬으로 열고, 아이폰은 홈 화면에 추가한 뒤 열어 주세요.");b.disabled=false;b.textContent="이 폰으로 알림 받기";return;}
+  fetch(DB_URL+"/config/push.json",{cache:"no-store"}).then(function(r){return r.json();}).then(function(cf){if(!cf||!cf.vapid)throw "novapid";
+    return Notification.requestPermission().then(function(p){if(p!=="granted")throw "denied";
+      return navigator.serviceWorker.register("firebase-messaging-sw.js").then(function(reg){var u="https://www.gstatic.com/firebasejs/13.2.0/";
+        return Promise.all([import(u+"firebase-app.js"),import(u+"firebase-messaging.js")]).then(function(m){var A=m[0],M=m[1];
+          var a=(A.getApps()||[]).filter(function(x){return x.name==="adm";})[0]||A.initializeApp(WEB,"adm");var ms=M.getMessaging(a);
+          M.onMessage(ms,function(p){var n=p&&p.notification||{};alert((n.title||"알림")+"\n"+(n.body||""));list();});
+          return M.getToken(ms,{vapidKey:cf.vapid,serviceWorkerRegistration:reg});});});});})
+  .then(function(tok){return api("op=token",{token:tok});}).then(function(){b.textContent="✅ 이 폰으로 알림이 와요";})
+  .catch(function(e){b.disabled=false;b.textContent="이 폰으로 알림 받기";alert(e==="denied"?"휴대폰 설정에서 크롬 알림을 허용해 주세요.":e==="novapid"?"웹 푸시 키(config/push)가 아직 없어요. 설치안내 2단계를 해 주세요.":"알림을 켜지 못했어요: "+e);});}
+
+var q=/[?&]dev=([A-Z0-9]{10})/.exec(location.search);
+if(!K)login("");else if(q)dev(q[1]);else list();
+})();
+</script></body></html>
