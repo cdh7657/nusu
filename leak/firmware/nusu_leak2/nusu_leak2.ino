@@ -1,5 +1,8 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3 (12/3 기초형: 유량계·슈퍼캡 없이 압력센서 + 전동볼밸브만. cfg noFlow=1 기본)
+   - 유량계 없음: 수전 열림·닫힘 압력 파형으로 "물 쓰는 중"을 판단 → 조용한 10분 뒤 3분 압력시험
+   - 슈퍼캡 없음: 시험 중 정전되면 밸브가 잠긴 채 멈춤 → 전기가 돌아오면 부팅 때 엶. 급하면 밸브 수동 손잡이
   LK-2.3 (12/3 시험기 부품 확정 반영)
    - 압력: 시험기는 ESP32-S3 내장 ADC(GPIO1)로 4,000회/초. ADS131M04는 국내 모듈이 없어 시험기에서 뺌(PRESS_ADC_INTERNAL 0이면 예전 코드)
            압력센서(1호기 보유분, 0.5~4.5V, 최대 압력은 cfg pmax) → 4.7kΩ/10kΩ 분압 → GPIO1
@@ -96,6 +99,8 @@ static uint16_t VALVE_SETTLE_MS = 1500;   // 다 돈 뒤 압력이 가라앉을 
 static uint16_t VALVE_MA = 500;           // 정격 전류(mA, 공개 사양). 기록용 — 전류 제한은 DRV8871 ILIM 62kΩ(약 1A)
 static bool     V_FB = false;             // 끝 접점 사용 (국내 3선식 밸브는 끝 접점 없음 → 시간 구동)
 static bool     V_ACT_LOW = false;        // 릴레이 모듈이 로우 트리거면 1
+static bool     NO_FLOW = true;           // 기초형: 유량계 없음 → 압력 파형으로 "물 쓰는 중"을 판단 (유량계 달면 cfg noFlow=0)
+bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
 static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘이 반대면 1
 static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
 static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
@@ -493,6 +498,7 @@ void pullCfg() {
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
   VALVE_SETTLE_MS = jnum(js, "valveSettleMs", VALVE_SETTLE_MS); VALVE_MA = jnum(js, "valveMa", VALVE_MA);
   V_FB = jnum(js, "vFb", V_FB) != 0; V_SWAP = jnum(js, "vSwap", V_SWAP) != 0;
+  { bool nf = jnum(js, "noFlow", NO_FLOW) != 0; if (nf != NO_FLOW) { NO_FLOW = nf; nv.putBool("noFlow", nf); } }
   { bool al = jnum(js, "vActLow", V_ACT_LOW) != 0; if (al != V_ACT_LOW) { V_ACT_LOW = al; nv.putBool("vActLow", al); valveCoast(); } }
   VIN_MIN = jnum(js, "vinMin", VIN_MIN); VIN_DIV = jnum(js, "vinDiv", VIN_DIV);
   // 켜질 때 밸브를 움직이는 데 필요한 값은 저장(서버 연결 전에도 씀). 같으면 쓰지 않음
@@ -626,7 +632,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT); led(false);
   pinMode(PIN_BTN, INPUT_PULLUP);
-  V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW);
+  V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW); NO_FLOW = nv.getBool("noFlow", NO_FLOW);
   valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호)
   pinMode(PIN_DE, OUTPUT); digitalWrite(PIN_DE, LOW);
   pinMode(PIN_FB_OPEN, INPUT_PULLUP); pinMode(PIN_FB_CLOSED, INPUT_PULLUP);
@@ -685,7 +691,7 @@ void loop() {
   if (ms - lastSec >= 1000) {
     lastSec = ms;
     uint32_t t = nowEpoch();
-    qNow = readFlow(); pNow = takeP();
+    qNow = NO_FLOW ? 0 : readFlow(); pNow = takeP();
     // 파형 기준은 밸브 상태에 따라 다름 (잠기면 배관이 단단해져 같은 수전도 압력 변화가 큼)
     sd.openThr = sd.closeThr = valveIsOpen ? core.c.openThrOpen : core.c.openThrClosed;
     Sig sigs[8]; int ns;
@@ -696,6 +702,16 @@ void loop() {
       uint32_t back = (millis() - sigs[i].tMs) * (FS_RAW / 1000);
       if (back < rn) capRequest(sigs[i].type == SIG_OPEN ? "open" : sigs[i].type == SIG_CLOSE ? "close" : "step",
                                 rn - back, FS_RAW / 2, FS_RAW * 5 / 2, 4, t, false);
+    }
+    if (NO_FLOW) {   // 유량계 대신: 수전 열림 파형~닫힘 파형 사이와 파형 뒤 1분은 "쓰는 중"(1L/분), 나머지는 0
+      uint32_t m = millis();
+      for (int i = 0; i < ns; i++) {
+        lastSigMs = m;
+        if (sigs[i].type == SIG_OPEN) { tapOn = true; tapOnMs = m; }
+        if (sigs[i].type == SIG_CLOSE) tapOn = false;
+      }
+      if (tapOn && m - tapOnMs > 30UL * 60 * 1000) tapOn = false;   // 닫힘 파형을 놓쳤을 때 30분 뒤 풀림
+      qNow = (tapOn || (lastSigMs && m - lastSigMs < 60000)) ? 1.0f : 0.0f;
     }
     if (t) {
       time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
