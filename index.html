@@ -390,7 +390,7 @@ function houseInfoForm(h){h=h||{};
    +'<div class="field"><label for="hArea">전체 크기 (평, 대략)</label><input id="hArea" inputmode="numeric" maxlength="4" value="'+esc(h.area||"")+'" placeholder="예) 30"></div>'
    +'<div class="box" style="gap:8px;padding:10px 12px">'+stepper("hLiving","거실",h.living==null?1:h.living)+stepper("hRooms","방",h.rooms==null?2:h.rooms)+stepper("hBaths","화장실",h.baths==null?1:h.baths)+'</div>'
    +'<div class="field"><span class="lbl">다용도실</span>'+chips("utility",["있음","없음"],h.utility)+'</div>'
-   +'<div class="field"><span class="lbl">물</span>'+chips("water",["상수도","지하수"],h.water,true)+'<span class="sub">중복 선택 가능</span></div>'
+   +'<div class="field"><span class="lbl">물</span>'+chips("water",["상수도","마을상수도","지하수"],h.water,true)+'<span class="sub">중복 선택 가능</span></div>'
    +'<div class="field"><span class="lbl">하수</span>'+chips("sewage",["정화조","오수합병"],h.sewage)+'<span class="sub">잘 모르시면 비워 두세요</span></div>'
    +(function(){var ps=parts(h.heat),known=ps.filter(function(x){return HEATS.indexOf(x)>=0;}),cu=ps.filter(function(x){return HEATS.indexOf(x)<0;});if(cu.length&&known.indexOf("기타")<0)known.push("기타");return '<div class="field"><span class="lbl">난방</span>'+chips("heat",HEATS,known.join(", "),true)+'<span class="sub">중복 선택 가능</span><input id="hHeatEt" maxlength="20" placeholder="난방 종류를 적어 주세요 (예: 펠릿보일러)" aria-label="기타 난방 종류" value="'+esc(cu.join(", "))+'"'+(known.indexOf("기타")>=0?"":" hidden")+'></div>';})()
    +'<p class="sub">건물 구조, 계량기·메인 밸브 위치처럼 전문가가 봐야 아는 것은 방문할 때 저희가 확인해 기록해 드려요.</p>';}
