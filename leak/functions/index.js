@@ -344,7 +344,9 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH",
      // LK-2.2 전동볼밸브·J② 시험 일정
      "valveTimeoutMs", "valveRunMs", "valveSettleMs", "valveMa", "vFb", "vSwap", "vinMin", "vinDiv", "openCheckSec",
-     "testEverySec", "testQuietSec", "qZero", "noTestSec", "fastDrop", "idleCloseAwaySec"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
+     "testEverySec", "testQuietSec", "qZero", "noTestSec", "fastDrop", "idleCloseAwaySec",
+     // LK-2.3b 벤치판: 밸브 종류·릴레이 트리거, 유량 출처·펄스/L, 물 안 쓸 때 1초 기록
+     "vType", "vActLow", "flowSrc", "flowPpl", "secLog", "secBatch"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
     if (b.mode === "prv" || b.mode === "basic") up.mode = b.mode;
     if (typeof b.freezeWarn === "boolean") up.freezeWarn = b.freezeWarn;
     if (dev.length !== 10 || !Object.keys(up).length) { res.status(400).json({ err: "cfg" }); return; }

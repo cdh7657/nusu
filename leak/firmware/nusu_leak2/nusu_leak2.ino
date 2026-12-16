@@ -1,5 +1,14 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b (12/17 벤치 시험판, 브랜치 lk23-bench — 12/16 결정 반영. 모의시험만, 실물 벤치 전)
+   - 밸브: 분리형 구동기 밸콘 AT12-3T + 볼밸브(cfg vType=1, 기본). 릴레이1(GPIO4) 하나만 씀, NC1 → 구동기 흰색.
+           릴레이 꺼짐 = 열림, 켜짐 = 닫힘. 잠근 동안 릴레이를 계속 켜 둠(예전 판은 6초 뒤 꺼서 다시 열렸음).
+           옛 일체형 3선식은 cfg vType=0 (예전 동작 그대로)
+   - 잠금 원칙: 잠금 시험에서 누수로 판정돼도 다시 열고 알림(core.h autoProtect 기본 끔). 잠금 유지는 고객이 앱에서 고름
+   - 유량센서 YF-B1(펄스, GPIO7, 펄스 카운터). 펄스가 한 번 들어온 뒤부터 유량으로 물 사용을 판단하고,
+           그 전(센서 안 꽂음)에는 예전처럼 압력 파형으로 판단 → 센서 없이 먼저 벤치를 해도 설정을 바꿀 필요 없음 (cfg flowSrc)
+   - 물 안 쓸 때 압력 1초 기록 → /leak/{코드}/sec/{시작시각} 에 60초씩 묶어 올림 (cfg secLog, secBatch)
+   - 핀: GPIO7은 유량 펄스 전용(밸브 끝 접점은 vFb=1이고 flowSrc가 펄스가 아닐 때만). 끝 접점을 안 쓰면 GPIO7·8 내부 풀업 안 검
   LK-2.3 (12/3 기초형: 유량계·슈퍼캡 없이 압력센서 + 전동볼밸브만. cfg noFlow=1 기본)
    - 유량계 없음: 수전 열림·닫힘 압력 파형으로 "물 쓰는 중"을 판단 → 조용한 10분 뒤 3분 압력시험
    - 슈퍼캡 없음: 시험 중 정전되면 밸브가 잠긴 채 멈춤 → 전기가 돌아오면 부팅 때 엶. 급하면 밸브 수동 손잡이
@@ -64,8 +73,11 @@
 #include "mbedtls/base64.h"
 #include "esp_sleep.h"
 #include "core.h"
+#include "bench.h"
+#include "driver/pulse_cnt.h"
+#include "driver/gpio.h"
 
-#define FW_VER "LK-2.3"
+#define FW_VER "LK-2.3b"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -73,9 +85,14 @@ static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 static const int PIN_SCLK = 12, PIN_MOSI = 11, PIN_MISO = 13, PIN_CS = 10, PIN_DRDY = 9, PIN_SYNC = 14;
 static const int PIN_RX = 18, PIN_TX = 17, PIN_DE = 16;
 static const int PIN_V1 = 4, PIN_V2 = 5, PIN_VIN = 6;   // V1=IN1(닫힘 방향), V2=IN2(열림 방향)
-static const int PIN_FB_OPEN = 7, PIN_FB_CLOSED = 8;     // 밸브 끝 접점(내부 풀업, 도달 시 LOW)
+static const int PIN_FB_OPEN = 7, PIN_FB_CLOSED = 8;     // 밸브 끝 접점(내부 풀업, 도달 시 LOW) — vFb=1일 때만
+static const int PIN_FLOW = 7;                           // 유량센서 YF-B1 펄스 (10k/20k 분압으로 5V → 3.3V). 끝 접점 열림과 같은 핀
 static const int PIN_LED = 2, PIN_BTN = 0;
 static const int PIN_TEMP = 15;
+// 핀 겹침 정리(12/16 벤치 준비 문서 5번):
+//  - 5V 전원 감시는 GPIO2(LED)에 두지 않음. 붙인다면 GPIO10(ADC1, 내장 ADC 판에서는 비어 있음) — 이 판에는 코드 없음
+//  - ADS1115(SDA 8·SCL 9)는 벤치에서 쓰지 않음. 쓸 때는 끝 접점(8)·ADS131 DRDY(9)를 안 쓰는 판에서만
+//  - GPIO3은 부팅 설정 핀이라 쓰지 않음. GPIO6은 12V 감시(100k/22k)
 
 // ---- 보정값 (서버 cfg 로 바꿀 수 있음) ----
 static float P_GAIN = 0.0f;     // bar / ADC 코드  (설치 때 0bar·기준압 두 점으로 맞춤, 0이면 아래 기본식)
@@ -99,7 +116,13 @@ static uint16_t VALVE_SETTLE_MS = 1500;   // 다 돈 뒤 압력이 가라앉을 
 static uint16_t VALVE_MA = 500;           // 정격 전류(mA, 공개 사양). 기록용 — 전류 제한은 DRV8871 ILIM 62kΩ(약 1A)
 static bool     V_FB = false;             // 끝 접점 사용 (국내 3선식 밸브는 끝 접점 없음 → 시간 구동)
 static bool     V_ACT_LOW = false;        // 릴레이 모듈이 로우 트리거면 1
-static bool     NO_FLOW = true;           // 기초형: 유량계 없음 → 압력 파형으로 "물 쓰는 중"을 판단 (유량계 달면 cfg noFlow=0)
+// 유량 출처: 0 = 유량계 없음(압력 파형으로 "물 쓰는 중" 판단), 1 = YF-B1 펄스(펄스가 들어오기 전엔 0처럼 동작, 기본), 2 = RS485 유량계
+static uint8_t  FLOW_SRC = 1;
+static uint8_t  V_TYPE = 1;               // 0 = 일체형 3선식(시간 구동 뒤 끔), 1 = 분리형 AT12-3T(잠근 동안 릴레이 유지, 기본)
+static bool     SEC_ON = true;            // 물 안 쓸 때 압력 1초 기록
+FlowPulse fp;                             // 펄스 → L/분 (bench.h)
+SecLog secLog;                            // 1초 기록 묶음 (bench.h)
+bool flowWave() { return FLOW_SRC == 0 || (FLOW_SRC == 1 && !fp.seen); }   // 압력 파형으로 물 사용을 판단하는 중인지
 bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
 static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘이 반대면 1
 static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
@@ -268,21 +291,19 @@ void sendAlert(uint8_t a, uint32_t t, float info);
 bool fbOpen() { return digitalRead(PIN_FB_OPEN) == LOW; }
 bool fbClosed() { return digitalRead(PIN_FB_CLOSED) == LOW; }
 void vOut(int pin, bool on) { digitalWrite(pin, (on != V_ACT_LOW) ? HIGH : LOW); }
-void valveCoast() { vOut(PIN_V1, false); vOut(PIN_V2, false); }
-void valveDrive(bool open) {
-  bool in2 = open != V_SWAP;      // 기본: 열림 = IN2 HIGH, 닫힘 = IN1 HIGH
-  vOut(PIN_V1, !in2); vOut(PIN_V2, in2);   // 릴레이: 한쪽 선에만 12V
-}
+void valveCoast() { vOut(PIN_V1, false); vOut(PIN_V2, false); }   // 릴레이 둘 다 끔 (AT12-3T면 = 열림 쪽)
+// 지금 목표·움직임에 맞게 릴레이 출력 (bench.h valveLevels). AT12-3T는 잠근 동안 계속 켜 둠
+void valveApply() { bool a, b; valveLevels(V_TYPE, V_SWAP, valveIsOpen, vMoving, a, b); vOut(PIN_V1, a); vOut(PIN_V2, b); }
 void valveCmd(bool open) {
   if (vMoving && vDir == open) return;                 // 같은 방향으로 이미 도는 중
-  if (vMoving) { valveCoast(); delay(100); }           // 반대 방향 전환: 잠깐 쉬었다가
+  if (vMoving && V_TYPE == 0) { valveCoast(); delay(100); }   // 3선식 반대 방향 전환: 잠깐 쉬었다가
   valveIsOpen = open; core.valveOpen = open; vChkClose = false;
   nv.putBool("vopen", open);
-  if (V_FB && (open ? fbOpen() : fbClosed())) { vDoneMs = millis(); return; }   // 이미 그 자리
+  if (V_FB && (open ? fbOpen() : fbClosed())) { vDoneMs = millis(); valveApply(); return; }   // 이미 그 자리
   // 반사파 자료: 앞 0.5초 + 구동 5초 + 1.5초, 2,000회/초 (링 10초 안)
   capRequest(open ? "valve_open" : "valve_close", ringN, FS_RAW / 2, FS_RAW * 13 / 2, 2, nowEpoch(), true);
-  valveDrive(open);
   vMoving = true; vDir = open; vStart = millis(); vLowSince = 0; vRuns++;
+  valveApply();
 }
 void valveTick(uint32_t ms);
 void valveBlocking(bool open) { valveCmd(open); while (vMoving) { valveTick(millis()); delay(10); } }
@@ -293,9 +314,9 @@ void valveTick(uint32_t ms) {
     if (vDir ? fbOpen() : fbClosed()) { if (!vLowSince) vLowSince = ms; else if (ms - vLowSince >= 50) stop = true; }   // 50ms 떨림 거름
     else vLowSince = 0;
     if (!stop && el >= VALVE_TIMEOUT_MS) { stop = true; fault = (!fbOpen() && !fbClosed()) ? 4 : 3; }
-  } else stop = el >= VALVE_RUN_MS;
+  } else stop = el >= VALVE_RUN_MS;   // AT12-3T: 끝 접점 없음 → 다 돌았다고 보는 시간(사양 약 4초). 출력은 그대로 유지
   if (!stop) return;
-  valveCoast(); vMoving = false; vDoneMs = ms; vLastMs = el;
+  vMoving = false; valveApply(); vDoneMs = ms; vLastMs = el;   // 3선식은 여기서 끔, AT12-3T는 잠금 신호 유지
   Serial.printf("[밸브] %s %lu ms%s\n", vDir ? "열림" : "잠김", (unsigned long)el, fault ? " 고장" : "");
   if (fault) {
     vFault = fault; uint32_t t = nowEpoch(); if (t) sendAlert(AL_VALVE_FAULT, t, fault);
@@ -314,6 +335,27 @@ void valveCheckClosed(uint32_t ms, float q, uint32_t t) {
   } } else if (ms - vChkFrom > 30000) vChkClose = false;      // 30초 동안 흐름 없음 = 잘 잠김
   else vChkN = 0;
 }
+// ---------------- 유량센서 YF-B1 (펄스 카운터) ----------------
+pcnt_unit_handle_t pcU = nullptr; pcnt_channel_handle_t pcC = nullptr; bool pcOk = false;
+void flowBegin() {
+  if (FLOW_SRC != 1) return;
+  pcnt_unit_config_t uc = {}; uc.low_limit = -1; uc.high_limit = 30000;   // 1초마다 비움 (최대 약 275펄스/초)
+  if (pcnt_new_unit(&uc, &pcU) != ESP_OK) { Serial.println("유량 펄스 카운터 실패"); return; }
+  pcnt_glitch_filter_config_t fc = {}; fc.max_glitch_ns = 1000;           // 1µs 미만 잡음 거름
+  pcnt_unit_set_glitch_filter(pcU, &fc);
+  pcnt_chan_config_t cc = {}; cc.edge_gpio_num = PIN_FLOW; cc.level_gpio_num = -1;
+  if (pcnt_new_channel(pcU, &cc, &pcC) != ESP_OK) { Serial.println("유량 펄스 채널 실패"); return; }
+  pcnt_channel_set_edge_action(pcC, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_HOLD);   // 올라가는 쪽만 셈
+  gpio_pullup_dis((gpio_num_t)PIN_FLOW); gpio_pulldown_dis((gpio_num_t)PIN_FLOW);   // 외부 10k/20k 분압 그대로 (20k가 GND로 끌어내림)
+  pcnt_unit_enable(pcU); pcnt_unit_clear_count(pcU); pcnt_unit_start(pcU);
+  pcOk = true;
+}
+uint32_t flowTake() {   // 지난 호출 뒤 펄스 수
+  if (!pcOk) return 0;
+  int c = 0; pcnt_unit_get_count(pcU, &c); pcnt_unit_clear_count(pcU);
+  return c > 0 ? (uint32_t)c : 0;
+}
+
 float readVin() { uint32_t mv = 0; for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_VIN); return mv / 8.0f / 1000.0f * VIN_DIV; }
 
 // ---------------- 배관 온도 (DS18B20 ×2) ----------------
@@ -453,7 +495,9 @@ void sendStatus(uint32_t t) {
              ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"tN\":" + tCount +
              ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn +
              ",\"vRuns\":" + vRuns + ",\"vFault\":" + vFault + ",\"vLastMs\":" + vLastMs +
-             ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone + "}";
+             ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone +
+             ",\"vType\":" + V_TYPE + ",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pulses\":" + fp.total +
+             ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + "}";
   db("PUT", "/leak/" + code + "/st", b);
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
@@ -466,6 +510,19 @@ void sendHour() {
              (H.tcMin < 99 ? String(",\"tcMin\":") + num(H.tcMin, 1) + ",\"tcMax\":" + num(H.tcMax, 1) : String("")) +
              (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) : String("")) + "}";
   db("PUT", "/leak/" + code + "/hist/" + String(H.key), b);
+}
+
+// 1초 압력 묶음 올리기: { t: 시작 시각(초), n, dt: 1, valve, st, flow, pm: [mbar…] }  (압력 오류는 null)
+void sendSec() {
+  if (!secLog.n) return;
+  String b; b.reserve(64 + secLog.n * 6);
+  b = String("{\"t\":") + secLog.t0 + ",\"n\":" + secLog.n + ",\"dt\":1,\"valve\":\"" + (secLog.vOpen ? "open" : "closed") +
+      "\",\"st\":\"" + stName(secLog.st) + "\",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pm\":[";
+  for (int i = 0; i < secLog.n; i++) { if (i) b += ","; if (secLog.v[i] == -32768) b += "null"; else b += (int)secLog.v[i]; }
+  b += "]}";
+  int r = db("PUT", "/leak/" + code + "/sec/" + String(secLog.t0), b);
+  if (r != 200) secLog.lost += secLog.n;            // 와이파이 끊김 등: 버리고 개수만 셈(상태에 보고)
+  secLog.clear();
 }
 
 void pullCfg() {
@@ -497,9 +554,16 @@ void pullCfg() {
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
   VALVE_SETTLE_MS = jnum(js, "valveSettleMs", VALVE_SETTLE_MS); VALVE_MA = jnum(js, "valveMa", VALVE_MA);
-  V_FB = jnum(js, "vFb", V_FB) != 0; V_SWAP = jnum(js, "vSwap", V_SWAP) != 0;
-  { bool nf = jnum(js, "noFlow", NO_FLOW) != 0; if (nf != NO_FLOW) { NO_FLOW = nf; nv.putBool("noFlow", nf); } }
-  { bool al = jnum(js, "vActLow", V_ACT_LOW) != 0; if (al != V_ACT_LOW) { V_ACT_LOW = al; nv.putBool("vActLow", al); valveCoast(); } }
+  V_FB = jnum(js, "vFb", V_FB) != 0 && FLOW_SRC != 1; V_SWAP = jnum(js, "vSwap", V_SWAP) != 0;   // GPIO7을 유량 펄스로 쓰면 끝 접점 못 씀
+  {   // 유량 출처. 옛 키 noFlow(1 = 유량계 없음, 0 = RS485)도 받음. 바뀌면 저장하고 다시 켤 때 적용(펄스 카운터 설정 때문에)
+    int fs = (int)jnum(js, "flowSrc", -1);
+    if (fs < 0 && js.indexOf("\"noFlow\"") >= 0) fs = jnum(js, "noFlow", 1) != 0 ? 0 : 2;
+    if (fs >= 0 && fs <= 2 && fs != nv.getUChar("flowSrc", FLOW_SRC)) { nv.putUChar("flowSrc", fs); Serial.printf("유량 출처 %d → 다시 켤 때 적용\n", fs); }
+  }
+  fp.ppl = jnum(js, "flowPpl", fp.ppl);
+  SEC_ON = jnum(js, "secLog", SEC_ON) != 0; secLog.batch = jnum(js, "secBatch", secLog.batch);
+  { int vt = (int)jnum(js, "vType", V_TYPE); if (vt >= 0 && vt <= 1 && vt != V_TYPE) { V_TYPE = vt; nv.putUChar("vType", vt); valveApply(); } }
+  { bool al = jnum(js, "vActLow", V_ACT_LOW) != 0; if (al != V_ACT_LOW) { V_ACT_LOW = al; nv.putBool("vActLow", al); valveApply(); } }
   VIN_MIN = jnum(js, "vinMin", VIN_MIN); VIN_DIV = jnum(js, "vinDiv", VIN_DIV);
   // 켜질 때 밸브를 움직이는 데 필요한 값은 저장(서버 연결 전에도 씀). 같으면 쓰지 않음
   if (nv.getBool("vSwap", false) != V_SWAP) nv.putBool("vSwap", V_SWAP);
@@ -632,15 +696,18 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT); led(false);
   pinMode(PIN_BTN, INPUT_PULLUP);
-  V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW); NO_FLOW = nv.getBool("noFlow", NO_FLOW);
-  valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호)
+  // 저장값은 nv.begin 뒤에 읽어야 함 (예전 판은 begin 전에 읽어서 vActLow·noFlow 저장값이 켤 때 안 먹었음)
+  nv.begin("leak2", false);
+  V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW);
+  FLOW_SRC = nv.getUChar("flowSrc", FLOW_SRC); if (FLOW_SRC > 2) FLOW_SRC = 1;
+  V_TYPE = nv.getUChar("vType", V_TYPE); if (V_TYPE > 1) V_TYPE = 1;
+  valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호). AT12-3T는 꺼짐 = 열림
   pinMode(PIN_DE, OUTPUT); digitalWrite(PIN_DE, LOW);
-  pinMode(PIN_FB_OPEN, INPUT_PULLUP); pinMode(PIN_FB_CLOSED, INPUT_PULLUP);
   analogReadResolution(12);
 
-  nv.begin("leak2", false);
   VIN_MIN = nv.getFloat("vinMin", VIN_MIN); VIN_DIV = nv.getFloat("vinDiv", VIN_DIV);
-  V_SWAP = nv.getBool("vSwap", V_SWAP); V_FB = nv.getBool("vFb", V_FB);
+  V_SWAP = nv.getBool("vSwap", V_SWAP); V_FB = nv.getBool("vFb", V_FB) && FLOW_SRC != 1;
+  if (V_FB) { pinMode(PIN_FB_OPEN, INPUT_PULLUP); pinMode(PIN_FB_CLOSED, INPUT_PULLUP); }   // 끝 접점을 쓸 때만 풀업(GPIO7은 유량 펄스와 같은 핀)
   // 정전 중 깨어남(절전 타이머): 아직 전기가 없으면 밸브는 건드리지 않고 다시 잠
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && readVin() < VIN_MIN + 0.3f) sleepUntilPower();
   code = nv.getString("code", "");
@@ -649,12 +716,15 @@ void setup() {
   Serial.printf("\n대원 누수감지기 %s  코드 %s\n", FW_VER, prettyCode().c_str());
 
   // 켜질 때: 누수로 잠가 둔 상태였으면 그대로, 아니면 연다 (전원 문제로 물이 끊기지 않게)
+  //   12/16부터 누수 잠금(ST_LEAK_HELD)은 고객이 잠그기를 눌렀거나 고객이 켠 자동 잠금·서버 autoProtect일 때만 생김
+  //   → 고객이 고른 잠금만 다시 잠금. AT12-3T는 ESP32가 켜지기 전 몇 초 동안 릴레이가 꺼져 있어 잠깐 열렸다가 다시 잠김(벤치 확인)
   bool held = nv.getBool("held", false);
   if (held) { valveBlocking(false); core.st = ST_LEAK_HELD; core.valveOpen = false; }
   else valveBlocking(true);
 
   kLoad();
-  mb.begin(MB_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
+  if (FLOW_SRC == 2) mb.begin(MB_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
+  flowBegin();
   tempBegin();
   adcBegin();
   if (!joinWifi(20000)) startPortal(10);
@@ -691,7 +761,9 @@ void loop() {
   if (ms - lastSec >= 1000) {
     lastSec = ms;
     uint32_t t = nowEpoch();
-    qNow = NO_FLOW ? 0 : readFlow(); pNow = takeP();
+    uint32_t pulses = flowTake();
+    float qp = fp.update(pulses);                      // 펄스 → L/분, 센서를 아직 못 봤으면 -2
+    qNow = FLOW_SRC == 2 ? readFlow() : (FLOW_SRC == 1 && fp.seen ? qp : 0); pNow = takeP();
     // 파형 기준은 밸브 상태에 따라 다름 (잠기면 배관이 단단해져 같은 수전도 압력 변화가 큼)
     sd.openThr = sd.closeThr = valveIsOpen ? core.c.openThrOpen : core.c.openThrClosed;
     Sig sigs[8]; int ns;
@@ -703,7 +775,7 @@ void loop() {
       if (back < rn) capRequest(sigs[i].type == SIG_OPEN ? "open" : sigs[i].type == SIG_CLOSE ? "close" : "step",
                                 rn - back, FS_RAW / 2, FS_RAW * 5 / 2, 4, t, false);
     }
-    if (NO_FLOW) {   // 유량계 대신: 수전 열림 파형~닫힘 파형 사이와 파형 뒤 1분은 "쓰는 중"(1L/분), 나머지는 0
+    if (flowWave()) {   // 유량계 대신: 수전 열림 파형~닫힘 파형 사이와 파형 뒤 1분은 "쓰는 중"(1L/분), 나머지는 0
       uint32_t m = millis();
       for (int i = 0; i < ns; i++) {
         lastSigMs = m;
@@ -754,6 +826,11 @@ void loop() {
       if (!isnan(tcNow)) { if (tcNow < H.tcMin) H.tcMin = tcNow; if (tcNow > H.tcMax) H.tcMax = tcNow; }
       if (!isnan(thNow) && thNow > H.thMax) H.thMax = thNow;
       if (valveIsOpen && lt.tm_hour >= 2 && lt.tm_hour < 5 && qNow >= 0 && qNow < H.qMinNight) H.qMinNight = qNow;
+
+      // 물 안 쓸 때 압력 1초 기록 (잠금 시험 3분 포함). 물을 쓰기 시작하거나 1초가 빠지거나 밸브가 바뀌면 묶음을 끊고 올림
+      bool idle = qNow < core.c.qZero;
+      if (secLog.needFlush(t, idle, valveIsOpen)) sendSec();
+      if (SEC_ON && idle) { secLog.add(t, pNow, valveIsOpen, core.st); if (secLog.full()) sendSec(); }
     }
   }
 
