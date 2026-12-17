@@ -356,7 +356,7 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "vType", "vActLow", "flowSrc", "flowPpl", "secLog", "secBatch",
      // 12/17 저녁: 무응답 큰 누수 잠금(고객 선택 0 안 고름·1 10분·2 30분·3 안 잠금), F2 보충수·온수, TS2·온도센서 고장
      "noAnsLock", "bigLeakLpm", "awayUseLock", "f2", "flow2Ppl", "mkMaxSec", "mkMaxL", "mkDiff", "mkLearnDays", "mkMinN", "mkAbsN", "mkMinL", "mkAbsL", "mkHidN",
-     "hotSec", "hotFrac", "leakFloor", "boilMaxP", "flatDrop", "flatSec", "obsMaxSec", "tsNeed", "tempFaultSec"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
+     "hotSec", "hotFrac", "hotRise", "hotAbs", "sigResetMax", "leakFloor", "boilMaxP", "flatDrop", "flatSec", "obsMaxSec", "tsNeed", "tempFaultSec"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
     if (b.mode === "prv" || b.mode === "basic") up.mode = b.mode;
     ["ts1", "tsH", "ts2"].forEach((k) => { if (typeof b[k] === "string" && /^[0-9A-Fa-f]{16}$/.test(b[k])) up[k] = b[k].toUpperCase(); });   // 온도센서 역할별 주소
     if (typeof b.freezeWarn === "boolean") up.freezeWarn = b.freezeWarn;

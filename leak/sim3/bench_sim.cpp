@@ -39,6 +39,11 @@ struct Cfg3 {
   double ackAt = -1;          // 고객 "쓰는 중이에요" 누르는 시각
   double t20 = NAN, t2Rate = 0, t2MissAt = -1;   // TS2 온도(처음 값, 시간당 변화), 빠지는 시각
   uint8_t tsNeed = 0;
+  // ---- 12/17 밤: TS3 보일러 온수 출구 배관 온도 ----
+  bool ts3 = false;           // TS3 꽂음
+  double fireQ = 2.0;         // 보일러가 온수 불을 켜는 최소 유량(L/분, 추정. 기종마다 다름)
+  double thAmb = 15, thSet = 45, thMains = 8;   // 보일러실, 온수 설정, 수돗물 온도(℃)
+  double th3MissAt = -1;      // TS3가 빠지는 시각
 };
 
 struct Res {
@@ -74,6 +79,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
   bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
   bool testTapArmed = tapDuringTestAt >= 0; double tapStart = -1;
   bool closePressed = false; bool feOn = false; double feLast = 0;
+  double dhw = 0, th3 = K.thAmb;   // 보일러 온수 쪽으로 지나는 물(L/분), TS3 배관 온도
   for (long ms = 0; ms < (long)(hours * 3600000); ms++) {
     double ts = ms / 1000.0;
     // --- 밸브 출력 → 구동기 ---
@@ -104,6 +110,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
       p += (target + hammer * std::sin(ms * 0.3) - p) * 0.2; qThrough = q;
       r.lostL += (leak + (p2 ? hleak : 0)) / 60000.0; r.trueL += (tap + leak) / 60000.0;
       if (p2) q2 = hotTap + boil + hleak;
+      dhw = hotTap + (p2 ? hleak : 0);
     } else {
       double frac = p > 0 ? std::sqrt(std::max(0.0, p) / PS) : 0;
       double lk = leak + (p2 ? hleak : 0);
@@ -112,6 +119,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
       p -= ((qo + qb) / 60000.0) / CAP; if (p < 0) p = 0; qThrough = 0;
       r.lostL += lk * frac / 60000.0; r.trueL += qo / 60000.0;
       if (p2) q2 = (hotTap + hleak) * frac + qb;
+      dhw = (hotTap + (p2 ? hleak : 0)) * frac;
     }
     prevTap = tap;
     if (physClosed) { r.physClosedSec += 0.001; closedRun += 0.001; if (closedRun > r.maxPhysClosedRun) r.maxPhysClosedRun = closedRun; } else closedRun = 0;
@@ -148,6 +156,10 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     if (!std::isnan(K.tc0)) in.tc = (float)std::max(K.tcMin, K.tc0 + K.tcRate * ts / 3600.0); in.cmdOpen = false; in.cmdTest = false; in.ack = false;
     in.cmdClose = false;
     if (p2 && K.f2) in.q2 = fp2.seen ? qp2 : 0;
+    // TS3: 온수 불 켜짐(점화 유량 이상) → 설정 온도로, 불 안 켜진 흐름 → 수돗물 온도로, 흐름 없음 → 보일러실 온도로 천천히
+    { double tgt = dhw >= K.fireQ ? K.thSet : (dhw > 0.05 ? K.thMains : K.thAmb), tau = dhw >= K.fireQ ? 40 : (dhw > 0.05 ? 90 : 900);
+      th3 += (tgt - th3) / tau; }
+    if (K.ts3 && !(K.th3MissAt >= 0 && ts >= K.th3MissAt)) in.th = (float)(th3 + nz(rng) * 10);
     if (!std::isnan(K.t20) && !(K.t2MissAt >= 0 && ts >= K.t2MissAt)) in.t2 = (float)std::max(K.tcMin, K.t20 + K.t2Rate * ts / 3600.0);
     if (K.ackAt >= 0 && ts >= K.ackAt && !acked && core.askT) { in.ack = true; acked = true; }
     if (K.closeCmdAt >= 0 && ts >= K.closeCmdAt && !closePressed) { in.cmdClose = true; closePressed = true; }
@@ -390,5 +402,25 @@ int main(int argc, char** argv) {
     run("밤 0시반~6시 20분마다 8초 변기 물 보충(F1만)", k, u, 24); }
   { k = Cfg3(); k.flowPos = 2; for (int i = 0; i < 18; i++) k.boiler.push_back({0.5 * 3600 + i * 1200.0, 20, 1.5, 500});
     run("밤 0시반~6시 20분마다 20초 보일러 보충(F2·F1 같이)", k, dayH(1), 24); }
+  }
+  if (S(16)) {
+  printf("\n== 16) TS3(보일러 온수 출구 온도) · flowPos 2 · 온수 불 켜는 최소 유량 2L/분 가정 ==\n");
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.tsNeed = 4; k.boiler = mkDaily(3, 1.5, 60);
+  run("정상 3일 · 하루 1번 보충수", k, dayH(3), 72);
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.hotLeakQ = 3.0; k.hotLeakAt = 14 * 3600 + 86400;
+  run("2일째 14시 온수 쪽 누수 3L/분(불 켜짐)", k, dayH(2), 48);
+  k.hotLeakQ = 1.5; run("2일째 14시 온수 쪽 누수 1.5L/분(불 안 켜짐)", k, dayH(2), 48);
+  k.hotLeakQ = 0.5; run("2일째 14시 온수 쪽 누수 0.5L/분(F2·F1 못 봄)", k, dayH(2), 48);
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.heatQ = 1.0; k.heatAt = 14 * 3600 + 86400;
+  run("2일째 14시 난방배관 누수(보충수 계속 1L/분)", k, dayH(2), 48);
+  k.heatQ = 0.5; run("2일째 14시 난방배관 누수(보충수 계속 0.5L/분, F2 못 봄)", k, dayH(2), 48);
+  k.heatQ = 0.5; k.f2Start = 0.1; run("(비교) F2 저유량 센서 · 보충수 계속 0.5L/분", k, dayH(2), 48);
+  { k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.heatQ = 1.0; k.heatAt = 15 * 3600 + 900; auto u = dayH(1); u.push_back({15 * 3600, 900, 8, 400, 0.6});
+    run("15시 15분 샤워 끝나자마자 보충수 계속 1L/분(출구 아직 뜨거움)", k, u, 24); }
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.tsNeed = 4; k.th3MissAt = 2 * 3600; run("TS3가 2시간째 빠짐", k, dayH(1), 24);
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.away = true; k.hotLeakQ = 3.0; k.hotLeakAt = 4 * 3600; k.boiler = mkDaily(1, 1.5, 60);
+  run("집 비움 · 4시부터 온수 쪽 누수 3L/분", k, {}, 24);
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.away = true; k.heatQ = 1.0; k.heatAt = 4 * 3600;
+  run("집 비움 · 4시부터 난방배관 누수(보충수 계속 1L/분)", k, {}, 24);
   }
 }

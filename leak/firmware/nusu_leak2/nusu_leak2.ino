@@ -83,7 +83,7 @@
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b3"
+#define FW_VER "LK-2.3b4"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -94,7 +94,7 @@ static const int PIN_V1 = 4, PIN_V2 = 5, PIN_VIN = 6;   // V1=IN1(닫힘 방향)
 static const int PIN_FB_OPEN = 7, PIN_FB_CLOSED = 8;     // 밸브 끝 접점(내부 풀업, 도달 시 LOW) — vFb=1일 때만
 static const int PIN_FLOW = 7;                           // 유량센서 YF-B1 펄스 (10k/20k 분압으로 5V → 3.3V). 끝 접점 열림과 같은 핀
 static const int PIN_LED = 2, PIN_BTN = 0;
-static const int PIN_TEMP = 15;                          // DS18B20 1-wire: TS1(냉수)·온수·TS2(가장 추운 배관)를 한 선에
+static const int PIN_TEMP = 15;                          // DS18B20 1-wire: TS1(냉수)·TS3(보일러 온수 출구)·TS2(가장 추운 배관)를 한 선에
 static const int PIN_FLOW2 = 21;                         // (12/17) 보일러 급수관 유량센서 F2 펄스 (F1과 같은 10k/20k 분압). 빈 핀 21
 // 핀 겹침 정리(12/16 벤치 준비 문서 5번):
 //  - 5V 전원 감시는 GPIO2(LED)에 두지 않음. 붙인다면 GPIO10(ADC1, 내장 ADC 판에서는 비어 있음) — 이 판에는 코드 없음
@@ -377,7 +377,7 @@ uint32_t flowTake2() { return pcntTake(pcU2, pcOk2); }
 float readVin() { uint32_t mv = 0; for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_VIN); return mv / 8.0f / 1000.0f * VIN_DIV; }
 
 // ---------------- 배관 온도 (DS18B20 최대 3개, 한 선) ----------------
-// 역할: 0 TS1(냉수, 온도 보정·동파) · 1 온수(온도 보정) · 2 TS2(가장 추운 배관, 동파만)
+// 역할: 0 TS1(냉수, 온도 보정·동파) · 1 TS3 보일러 온수 출구(온도 보정, 12/17 온수 쪽 누수·난방 보충수 가름) · 2 TS2(가장 추운 배관, 동파만)
 // 기사가 설치 때 상태 화면의 주소를 보고 cfg ts1·tsH·ts2(16자리)로 정함. 안 정하면 찾은 순서: 3개면 TS1·온수·TS2, 2개면 TS1·온수(tSwap으로 바꿈)
 OneWire ow(PIN_TEMP);
 DallasTemperature ds(&ow);
@@ -552,7 +552,7 @@ void flowEpisode(uint32_t t) {
 
 // 온도센서 목록: [{"a":주소,"r":역할(ts1·hot·ts2·없음),"c":온도}] → 기사가 손으로 데워 보며 역할을 정함
 String tsList() {
-  static const char* RN[3] = {"ts1", "hot", "ts2"};
+  static const char* RN[3] = {"ts1", "ts3", "ts2"};   // ts3 = 보일러 온수 출구(cfg 키는 tsH 그대로)
   String s = "[";
   for (int i = 0; i < tCount; i++) {
     const char* r = ""; for (int k = 0; k < 3; k++) if (tRole[k] == i) r = RN[k];
@@ -652,7 +652,7 @@ void pullCfg() {
   c.mkMaxSec = jnum(js, "mkMaxSec", c.mkMaxSec); c.mkMaxL = jnum(js, "mkMaxL", c.mkMaxL); c.mkDiff = jnum(js, "mkDiff", c.mkDiff);
   c.mkLearnDays = jnum(js, "mkLearnDays", c.mkLearnDays); c.mkMinN = jnum(js, "mkMinN", c.mkMinN); c.mkAbsN = jnum(js, "mkAbsN", c.mkAbsN);
   c.mkMinL = jnum(js, "mkMinL", c.mkMinL); c.mkAbsL = jnum(js, "mkAbsL", c.mkAbsL); c.mkHidN = jnum(js, "mkHidN", c.mkHidN);
-  c.hotSec = jnum(js, "hotSec", c.hotSec); c.hotFrac = jnum(js, "hotFrac", c.hotFrac);
+  c.hotSec = jnum(js, "hotSec", c.hotSec); c.hotFrac = jnum(js, "hotFrac", c.hotFrac); c.hotRise = jnum(js, "hotRise", c.hotRise); c.sigResetMax = jnum(js, "sigResetMax", c.sigResetMax); c.hotAbs = jnum(js, "hotAbs", c.hotAbs);
   c.leakFloor = jnum(js, "leakFloor", c.leakFloor); c.boilMaxP = jnum(js, "boilMaxP", c.boilMaxP); c.flatDrop = jnum(js, "flatDrop", c.flatDrop);
   { uint32_t fs = jnum(js, "flatSec", c.flatSec); if (fs >= 5 && fs <= 31) c.flatSec = fs; }   // 지켜보기 기록이 32초라서
   c.obsMaxSec = jnum(js, "obsMaxSec", c.obsMaxSec); c.tempFaultSec = jnum(js, "tempFaultSec", c.tempFaultSec);
