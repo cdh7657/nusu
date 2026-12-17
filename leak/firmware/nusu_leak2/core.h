@@ -16,6 +16,8 @@
 //    잠그고 시험하다 누수로 판정되면 다시 열고 알린다(12/16: 누수 대응의 모든 선택은 고객). 고객이 앱에서 잠그기를 누르면
 //    그때 잠금 유지(ST_LEAK_HELD). 11/29의 "시험 중 누수면 잠금 유지"는 서버 cfg autoProtect=1로만 켬
 //    12/17: 단 집 비움 중 누수(시험 누수·잠긴 동안 하강)는 잠금 유지. 사람이 없어 계속 새기 때문(대표 결정)
+//    12/17 21:13 다시 정함(대표): 잠금 시험 중 누수면 집 비움 여부와 상관없이 잠근 채 두고 바로 알림, 고객이 앱에서 언제든 엶
+//    (autoProtect는 더 안 씀. 판정 보류·보일러 보충으로 본 시험은 전처럼 다시 엶)
 // 6) 겨울(12/17): 잠긴 채 배관이 3℃ 밑이면 "잠긴 채 동파 위험" 알림(자동으로 열지 않음, 열기·출동은 고객).
 //    물 틀어둠은 켠 뒤 2분 흐름을 배워 그보다 늘어난 흐름만 본다. 보일러 급수는 밸브 앞에서 분기(설치 전제)
 // 7) 보일러 보충수(12/17): 보충수는 필요할 때만 잠깐 들어간다. 유량센서가 밸브·보일러 분기 앞(flowPos 1)이면
@@ -146,7 +148,7 @@ struct Cfg {
   uint32_t overrideSec = 7200;// 고객이 연 뒤 자동 잠금 안 하는 시간
   float mnfLpm = 0.05f;       // 새벽 최소유량 기준
   uint8_t nightFrom = 0, nightTo = 6; // 취침 시간대(시)
-  bool autoProtect = false;   // 잠그고 시험하다 누수로 판정되면 잠금 유지할지. 기본 끔(12/16): 다시 열고 알림 → 고객이 잠그기를 고름
+  bool autoProtect = false;   // (12/17 21:13부터 안 씀: 시험 누수면 늘 잠금 유지) 옛 cfg 호환용
   bool autoLock = false;      // 열린 상태 이상 신호(큰 흐름·파손·집 비움 중 사용·응답 없음)에 장치가 스스로 잠글지.
                               // 기본은 끔: 알림만 보내고, 고객이 앱에서 "안 써요(잠그기)"를 누르거나 이 설정을 켰을 때만 잠금
   uint32_t reBurstSec = 600, reFlowSec = 1800; // 자동 잠금이 꺼져 있으면, 고객이 답할 때까지 큰 흐름은 10분·그 밖 흐름은 30분마다 다시 알림
@@ -272,6 +274,7 @@ struct Core {
   uint32_t obsT = 0; float obs[32]; uint8_t obsI = 0;   // 잠긴 채 압력이 빠진 뒤 지켜보기(보일러인지 누수인지)
   uint32_t hiT = 0;                              // 잠긴 압력이 기준 근처였던 마지막 시각(하강 속도 계산)
   bool splitHot = false;                         // 이번 시험은 "신호 없는 F2 흐름"을 가르려고 잠근 것
+  uint32_t sdT = 0; float sdP = 0;               // 그 시험에서 압력이 빠지기 시작한 시각·압력
   uint32_t hotKnownT = 0, heatKnownT = 0;        // 온수 쪽 누수 / 난방(보충수 계속)으로 확인한 시각
   float f2Th0 = NAN, f2ThMax = NAN;              // F2 흐름 시작 때 TS3 온도, 그 뒤 최고값
   uint32_t tsBad[3] = {0, 0, 0};                 // 온도센서(TS1·TS2·온수)가 안 읽히기 시작한 시각
@@ -351,7 +354,7 @@ struct Core {
     if (lastFire[a] && t - lastFire[a] < cool) return false;
     lastFire[a] = t; if (o.na < 6) o.alerts[o.na++] = a; return true;
   }
-  void go(uint8_t s, uint32_t t) { st = s; stSince = t; if (s != ST_HOLD) splitHot = false; }
+  void go(uint8_t s, uint32_t t) { st = s; stSince = t; if (s != ST_HOLD) splitHot = false; sdT = 0; }
   float curTc = NAN, curTh = NAN;
   void doClose(Out& o, uint32_t t, float p) {
     o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh; dropSince = 0; heatOn = 0; heatSum = 0;
@@ -643,8 +646,15 @@ struct Core {
       }
       case ST_HOLD: {
         if (c.flowPos == 1 && in.q >= 0 && q >= c.qMin) { heatOn++; heatSum += q; if (heatOn >= 10) lastBoilerSeen = t; }
-        // 신호 없는 F2 흐름을 가르는 시험은 이미 흐르는 물이 있어 빨리 빠지는 게 당연 → 열림 파형만으로 취소(급락만으로는 안 취소)
-        if (openSig || stepSig || (!splitHot && pc2ago - pc >= c.fastDrop)) {   // 수전 사용(압력 급락) → 시험 취소, 바로 열기
+        // 신호 없는 F2 흐름을 가르는 시험은 이미 흐르는 물이 있어 빨리 빠지는 게 당연 → 그 흐름의 하강보다 갑자기 3배 넘게 빨라질 때만 수전 사용으로 봄
+        //   (압력이 낮아진 뒤 수전을 열면 열림 파형이 약해 안 잡힐 수 있음. 누수·보충은 갈수록 느려지기만 함)
+        bool fastNow = pc2ago - pc >= c.fastDrop;
+        if (splitHot) {
+          if (!sdT && p0 - pc >= 0.02f) { sdT = t; sdP = pc; }
+          float el = sdT ? (float)(t - 2 - sdT) : 0;
+          fastNow = fastNow && sdT && el >= 5 && (pc2ago - pc) / 2.0f > 3.0f * fmaxf(0.002f, (sdP - pc2ago) / el);
+        }
+        if (openSig || stepSig || fastNow) {                                   // 수전 사용(압력 급락) → 시험 취소, 바로 열기
           doOpen(o, t, true); go(ST_OPEN, t); awayLock = false; break;       //   (취소는 시험으로 치지 않음 → 다시 조용해지면 시험)
         }
         bool leakNow = false;
@@ -686,9 +696,8 @@ struct Core {
           lastRes = 2; lastResT = t;
           heatEnd(o, t);
           lastTestDone = t;
-          // 12/17: 집 비움 중 누수면 잠금 유지(대표 결정). 평소는 다시 열고 고객이 잠그기를 고름(autoProtect=1이면 평소에도 유지)
-          if (c.autoProtect || (awayLock && in.away)) { awayLock = false; go(ST_LEAK_HELD, t); }
-          else { awayLock = false; doOpen(o, t, false); go(ST_OPEN, t); }
+          // 12/17 21:13 대표 결정: 잠금 시험 중 누수면 집 비움 여부와 상관없이 잠근 채 두고 바로 알림. 여는 건 고객(앱 "열기" → ST_OVERRIDE)
+          awayLock = false; go(ST_LEAK_HELD, t);
           break;
         }
         if (t - stSince >= c.holdSec) {                                      // 통과

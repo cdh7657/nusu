@@ -44,6 +44,7 @@ struct Cfg3 {
   double fireQ = 2.0;         // 보일러가 온수 불을 켜는 최소 유량(L/분, 추정. 기종마다 다름)
   double thAmb = 15, thSet = 45, thMains = 8;   // 보일러실, 온수 설정, 수돗물 온도(℃)
   double th3MissAt = -1;      // TS3가 빠지는 시각
+  double openCmdAt = -1;      // 고객 앱 "열기" 누르는 시각(초)
 };
 
 struct Res {
@@ -55,6 +56,8 @@ struct Res {
   int flowEps = 0, testRecs = 0;
   int mkSeen = 0, hotUse = 0, mkHid = 0;   // F2로 본 보충수·온수 사용 횟수, 시험에서 보충수로 본 횟수
   double lockAt = -1;            // 누수 잠금(LEAK_HELD) 들어간 시각
+  int lockN = 0;                 // 누수 잠금에 들어간 횟수(정상 생활 헛잠금 확인)
+  double openPressAt = -1, openDoneAt = -1, relockAt = -1;   // 고객 "열기" 누른 시각, 밸브 다 열린 시각, 그 뒤 다시 누수 잠금된 시각
   int secSamples = 0, secBatches = 0, secDuringUse = 0, secMaxBatch = 0;
   uint8_t endSt = 0; bool endPhysOpen = true; bool endTarget = true;
   double reopenAfterTap = -1;    // 시험 중 수전을 연 뒤 실제 밸브가 다 열리기까지(초)
@@ -78,7 +81,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
   double accP = 0; int accN = 0;
   bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
   bool testTapArmed = tapDuringTestAt >= 0; double tapStart = -1;
-  bool closePressed = false; bool feOn = false; double feLast = 0;
+  bool closePressed = false, openPressed = false; bool feOn = false; double feLast = 0;
   double dhw = 0, th3 = K.thAmb;   // 보일러 온수 쪽으로 지나는 물(L/분), TS3 배관 온도
   for (long ms = 0; ms < (long)(hours * 3600000); ms++) {
     double ts = ms / 1000.0;
@@ -163,6 +166,9 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     if (!std::isnan(K.t20) && !(K.t2MissAt >= 0 && ts >= K.t2MissAt)) in.t2 = (float)std::max(K.tcMin, K.t20 + K.t2Rate * ts / 3600.0);
     if (K.ackAt >= 0 && ts >= K.ackAt && !acked && core.askT) { in.ack = true; acked = true; }
     if (K.closeCmdAt >= 0 && ts >= K.closeCmdAt && !closePressed) { in.cmdClose = true; closePressed = true; }
+    if (K.openCmdAt >= 0 && ts >= K.openCmdAt && !openPressed) { in.cmdOpen = true; openPressed = true; r.openPressAt = ts; }
+    if (r.openPressAt >= 0 && r.openDoneAt < 0 && pos >= 1.0) r.openDoneAt = ts;
+    if (r.openPressAt >= 0 && r.relockAt < 0 && core.st == ST_LEAK_HELD && ts > r.openPressAt + 5) r.relockAt = ts;
     uint8_t st0 = core.st;
     core.c.flowReal = fp.seen;
     Out o = core.step(in, sd.out, ns); sd.nout = 0;
@@ -183,7 +189,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     for (int i = 0; i < o.na; i++) { r.alerts[o.alerts[i]]++; if (r.first[o.alerts[i]] < 0) r.first[o.alerts[i]] = ts; }
     if (core.mkKindT != mkKT) { mkKT = core.mkKindT; if (core.mkKind == 1) r.mkSeen++; else r.hotUse++; }
     r.mkHid = core.mkHidTotal; (void)resT;
-    if (core.st == ST_LEAK_HELD && st0 != ST_LEAK_HELD && r.lockAt < 0) r.lockAt = ts;
+    if (core.st == ST_LEAK_HELD && st0 != ST_LEAK_HELD) { if (r.lockAt < 0) r.lockAt = ts; r.lockN++; }
     // 1초 기록 (ino 와 같은 순서)
     bool idle = qNow < core.c.qZero;
     bool logNow = idle || !valveIsOpen || vMoving || (vDoneMs && (uint32_t)ms - vDoneMs < 60000);
@@ -211,6 +217,9 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
   printf(" | 시험 %d회 · 실제로 잠겨 있던 최장 %.0f초 · 끝 상태 %s/밸브 %s", r.tests, r.maxPhysClosedRun, SN[r.endSt], r.endPhysOpen ? "열림" : "잠김");
   if (K.leakAt >= 0 || K.hotLeakAt >= 0) printf(" · 샌 물 %.1fL", r.lostL);
   if (r.lockAt >= 0 && ev >= 0) printf(" · 누수 잠금 %.0f분째", (r.lockAt - ev) / 60.0);
+  if (r.lockN && ev < 0) printf(" · 누수 잠금 %d번(헛잠금)", r.lockN);
+  if (r.openPressAt >= 0) { printf(" · 고객 열기 뒤 밸브 다 열림 %.0f초", r.openDoneAt >= 0 ? r.openDoneAt - r.openPressAt : -1.0);
+    if (r.relockAt >= 0) printf(", %.0f분 뒤 다시 누수 잠금", (r.relockAt - r.openPressAt) / 60.0); }
   if (p2Report(K)) printf(" · F2 보충수 %d번·온수 %d번 · 시험에서 보충수로 본 것 %d번", r.mkSeen, r.hotUse, r.mkHid);
   printf("\n");
   return r;
@@ -381,7 +390,7 @@ int main(int argc, char** argv) {
   }
   k = Cfg3(); k.flowPos = 2; k.noAnsLock = 1; k.leakQ = 2.0; k.leakAt = 14 * 3600; k.ackAt = 14 * 3600 + 400;
   run("10분 선택 · 고객이 '쓰는 중' 누름", k, dayH(1), 24);
-  k = Cfg3(); k.flowPos = 2; k.noAnsLock = 1; k.leakQ = 0.6; k.leakAt = 14 * 3600; run("10분 선택 · 누수 분당 0.6L(1L 밑, 잠금 대상 아님)", k, dayH(1), 24);
+  k = Cfg3(); k.flowPos = 2; k.noAnsLock = 1; k.leakQ = 0.6; k.leakAt = 14 * 3600; run("10분 선택 · 누수 분당 0.6L(1L 밑, 무응답 잠금 대상 아님)", k, dayH(1), 24);
   { k = Cfg3(); k.flowPos = 2; k.noAnsLock = 1; auto u = dayH(1); u.push_back({15 * 3600, 2400, 7, 400, 0.6});
     run("10분 선택 · 15시 수전을 열고 40분 샤워(분당 7L)", k, u, 24); }
   { k = Cfg3(); k.flowPos = 2; k.noAnsLock = 1; k.hotLeakQ = 1.5; k.hotLeakAt = 14 * 3600; run("10분 선택 · 온수 쪽 누수 분당 1.5L", k, dayH(1), 24); }
@@ -402,6 +411,15 @@ int main(int argc, char** argv) {
     run("밤 0시반~6시 20분마다 8초 변기 물 보충(F1만)", k, u, 24); }
   { k = Cfg3(); k.flowPos = 2; for (int i = 0; i < 18; i++) k.boiler.push_back({0.5 * 3600 + i * 1200.0, 20, 1.5, 500});
     run("밤 0시반~6시 20분마다 20초 보일러 보충(F2·F1 같이)", k, dayH(1), 24); }
+  }
+  if (S(17)) {
+  printf("\n== 17) 12/17 21:13 잠금 규칙: 잠금 시험 중 누수면 평소에도 잠근 채 알림, 고객 앱 열기 · flowPos 2 ==\n");
+  k = Cfg3(); k.flowPos = 2; k.boiler = mkDaily(9, 1.5, 60); run("정상 생활 9일 · 보충수 하루 1번 (헛잠금 확인)", k, dayH(9), 216);
+  k = Cfg3(); k.flowPos = 2; k.ts3 = true; k.tsNeed = 4; k.boiler = mkDaily(3, 1.5, 60); run("정상 생활 3일 · TS3 꽂음 (헛잠금 확인)", k, dayH(3), 72);
+  k = Cfg3(); k.flowPos = 2; k.leakQ = 0.3; k.leakAt = 14 * 3600; run("14시부터 냉수 누수 0.3L/분 (사람 있음)", k, dayH(1), 24);
+  k = Cfg3(); k.flowPos = 2; k.leakQ = 0.02; k.leakAt = 0; run("물방울 누수 0.02L/분 (처음부터)", k, dayH(1), 24);
+  k = Cfg3(); k.flowPos = 2; k.leakQ = 0.3; k.leakAt = 14 * 3600; k.openCmdAt = 15 * 3600; run("0.3L/분 누수 잠금 뒤 15시 고객 앱 열기", k, dayH(1), 24);
+  k = Cfg3(); k.flowPos = 2; k.tc0 = 8; k.tcRate = -0.5; k.tsNeed = 1; k.leakQ = 0.3; k.leakAt = 2 * 3600; run("겨울 새벽 2시 누수 0.3L/분 · 잠긴 채 배관이 식음", k, {}, 24);
   }
   if (S(16)) {
   printf("\n== 16) TS3(보일러 온수 출구 온도) · flowPos 2 · 온수 불 켜는 최소 유량 2L/분 가정 ==\n");

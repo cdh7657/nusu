@@ -83,7 +83,7 @@
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b4"
+#define FW_VER "LK-2.3b5"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -822,8 +822,8 @@ void setup() {
   Serial.printf("\n대원 누수감지기 %s  코드 %s\n", FW_VER, prettyCode().c_str());
 
   // 켜질 때: 누수로 잠가 둔 상태였으면 그대로, 아니면 연다 (전원 문제로 물이 끊기지 않게)
-  //   12/16부터 누수 잠금(ST_LEAK_HELD)은 고객이 잠그기를 눌렀거나 고객이 켠 자동 잠금·서버 autoProtect일 때만 생김
-  //   → 고객이 고른 잠금만 다시 잠금. AT12-3T는 ESP32가 켜지기 전 몇 초 동안 릴레이가 꺼져 있어 잠깐 열렸다가 다시 잠김(벤치 확인)
+  //   누수 잠금(ST_LEAK_HELD): 고객 잠그기·자동 잠금·무응답 잠금·집 비움 누수, 12/17 21:13부터 잠금 시험 중 누수도
+  //   → 껐다 켜져도 잠금 유지(고객이 앱에서 열 때까지). AT12-3T는 ESP32가 켜지기 전 몇 초 동안 릴레이가 꺼져 있어 잠깐 열렸다가 다시 잠김(벤치 확인)
   bool held = nv.getBool("held", false);
   if (held) { valveBlocking(false); core.st = ST_LEAK_HELD; core.valveOpen = false; }
   else valveBlocking(true);
