@@ -83,7 +83,7 @@
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b"
+#define FW_VER "LK-2.3b3"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -94,7 +94,8 @@ static const int PIN_V1 = 4, PIN_V2 = 5, PIN_VIN = 6;   // V1=IN1(닫힘 방향)
 static const int PIN_FB_OPEN = 7, PIN_FB_CLOSED = 8;     // 밸브 끝 접점(내부 풀업, 도달 시 LOW) — vFb=1일 때만
 static const int PIN_FLOW = 7;                           // 유량센서 YF-B1 펄스 (10k/20k 분압으로 5V → 3.3V). 끝 접점 열림과 같은 핀
 static const int PIN_LED = 2, PIN_BTN = 0;
-static const int PIN_TEMP = 15;
+static const int PIN_TEMP = 15;                          // DS18B20 1-wire: TS1(냉수)·온수·TS2(가장 추운 배관)를 한 선에
+static const int PIN_FLOW2 = 21;                         // (12/17) 보일러 급수관 유량센서 F2 펄스 (F1과 같은 10k/20k 분압). 빈 핀 21
 // 핀 겹침 정리(12/16 벤치 준비 문서 5번):
 //  - 5V 전원 감시는 GPIO2(LED)에 두지 않음. 붙인다면 GPIO10(ADC1, 내장 ADC 판에서는 비어 있음) — 이 판에는 코드 없음
 //  - ADS1115(SDA 8·SCL 9)는 벤치에서 쓰지 않음. 쓸 때는 끝 접점(8)·ADS131 DRDY(9)를 안 쓰는 판에서만
@@ -127,6 +128,9 @@ static uint8_t  FLOW_SRC = 1;
 static uint8_t  V_TYPE = 1;               // 0 = 일체형 3선식(시간 구동 뒤 끔), 1 = 분리형 AT12-3T(잠근 동안 릴레이 유지, 기본)
 static bool     SEC_ON = true;            // 물 안 쓸 때 압력 1초 기록
 FlowPulse fp;                             // 펄스 → L/분 (bench.h)
+FlowPulse fp2;                            // (12/17) F2 보일러 급수관
+static bool F2_ON = true;                 // F2 꽂음(cfg f2). flowPos 2일 때만 판정에 씀
+float q2Now = NAN;                        // F2 L/분(없으면 NAN)
 SecLog secLog;                            // 1초 기록 묶음 (bench.h)
 bool flowWave() { return FLOW_SRC == 0 || (FLOW_SRC == 1 && !fp.seen); }   // 압력 파형으로 물 사용을 판단하는 중인지
 bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
@@ -343,37 +347,59 @@ void valveCheckClosed(uint32_t ms, float q, uint32_t t) {
   else vChkN = 0;
 }
 // ---------------- 유량센서 YF-B1 (펄스 카운터) ----------------
-pcnt_unit_handle_t pcU = nullptr; pcnt_channel_handle_t pcC = nullptr; bool pcOk = false;
+pcnt_unit_handle_t pcU = nullptr, pcU2 = nullptr; bool pcOk = false, pcOk2 = false;
+bool pcntOpen(int pin, pcnt_unit_handle_t* u) {
+  pcnt_unit_config_t uc = {}; uc.low_limit = -1; uc.high_limit = 30000;   // 1초마다 비움 (최대 약 275펄스/초)
+  if (pcnt_new_unit(&uc, u) != ESP_OK) { Serial.printf("유량 펄스 카운터 실패(%d)\n", pin); return false; }
+  pcnt_glitch_filter_config_t fc = {}; fc.max_glitch_ns = 1000;           // 1µs 미만 잡음 거름
+  pcnt_unit_set_glitch_filter(*u, &fc);
+  pcnt_channel_handle_t ch = nullptr;
+  pcnt_chan_config_t cc = {}; cc.edge_gpio_num = pin; cc.level_gpio_num = -1;
+  if (pcnt_new_channel(*u, &cc, &ch) != ESP_OK) { Serial.printf("유량 펄스 채널 실패(%d)\n", pin); return false; }
+  pcnt_channel_set_edge_action(ch, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_HOLD);   // 올라가는 쪽만 셈
+  gpio_pullup_dis((gpio_num_t)pin); gpio_pulldown_dis((gpio_num_t)pin);   // 외부 10k/20k 분압 그대로 (20k가 GND로 끌어내림)
+  pcnt_unit_enable(*u); pcnt_unit_clear_count(*u); pcnt_unit_start(*u);
+  return true;
+}
 void flowBegin() {
   if (FLOW_SRC != 1) return;
-  pcnt_unit_config_t uc = {}; uc.low_limit = -1; uc.high_limit = 30000;   // 1초마다 비움 (최대 약 275펄스/초)
-  if (pcnt_new_unit(&uc, &pcU) != ESP_OK) { Serial.println("유량 펄스 카운터 실패"); return; }
-  pcnt_glitch_filter_config_t fc = {}; fc.max_glitch_ns = 1000;           // 1µs 미만 잡음 거름
-  pcnt_unit_set_glitch_filter(pcU, &fc);
-  pcnt_chan_config_t cc = {}; cc.edge_gpio_num = PIN_FLOW; cc.level_gpio_num = -1;
-  if (pcnt_new_channel(pcU, &cc, &pcC) != ESP_OK) { Serial.println("유량 펄스 채널 실패"); return; }
-  pcnt_channel_set_edge_action(pcC, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_HOLD);   // 올라가는 쪽만 셈
-  gpio_pullup_dis((gpio_num_t)PIN_FLOW); gpio_pulldown_dis((gpio_num_t)PIN_FLOW);   // 외부 10k/20k 분압 그대로 (20k가 GND로 끌어내림)
-  pcnt_unit_enable(pcU); pcnt_unit_clear_count(pcU); pcnt_unit_start(pcU);
-  pcOk = true;
+  pcOk = pcntOpen(PIN_FLOW, &pcU);
+  pcOk2 = pcntOpen(PIN_FLOW2, &pcU2);   // F2. 안 꽂혀 있으면 펄스 0(풀다운)
 }
-uint32_t flowTake() {   // 지난 호출 뒤 펄스 수
-  if (!pcOk) return 0;
-  int c = 0; pcnt_unit_get_count(pcU, &c); pcnt_unit_clear_count(pcU);
+uint32_t pcntTake(pcnt_unit_handle_t u, bool ok) {   // 지난 호출 뒤 펄스 수
+  if (!ok) return 0;
+  int c = 0; pcnt_unit_get_count(u, &c); pcnt_unit_clear_count(u);
   return c > 0 ? (uint32_t)c : 0;
 }
+uint32_t flowTake() { return pcntTake(pcU, pcOk); }
+uint32_t flowTake2() { return pcntTake(pcU2, pcOk2); }
 
 float readVin() { uint32_t mv = 0; for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(PIN_VIN); return mv / 8.0f / 1000.0f * VIN_DIV; }
 
-// ---------------- 배관 온도 (DS18B20 ×2) ----------------
+// ---------------- 배관 온도 (DS18B20 최대 3개, 한 선) ----------------
+// 역할: 0 TS1(냉수, 온도 보정·동파) · 1 온수(온도 보정) · 2 TS2(가장 추운 배관, 동파만)
+// 기사가 설치 때 상태 화면의 주소를 보고 cfg ts1·tsH·ts2(16자리)로 정함. 안 정하면 찾은 순서: 3개면 TS1·온수·TS2, 2개면 TS1·온수(tSwap으로 바꿈)
 OneWire ow(PIN_TEMP);
 DallasTemperature ds(&ow);
-DeviceAddress tAddr[2]; int tCount = 0;
-float tcNow = NAN, thNow = NAN; uint32_t tReqMs = 0; bool tPending = false;
+DeviceAddress tAddr[3]; int tCount = 0; int8_t tRole[3] = {-1, -1, -1};   // tRole[역할] = tAddr 칸
+String TS_A[3];                                       // cfg 로 받은 역할별 주소(16자리, 빈칸이면 순서대로)
+float tcNow = NAN, thNow = NAN, t2Now = NAN; uint32_t tReqMs = 0; bool tPending = false;
+String addrHex(const DeviceAddress a) { char b[17]; for (int i = 0; i < 8; i++) sprintf(b + i * 2, "%02X", a[i]); b[16] = 0; return String(b); }
+void tempRoles() {
+  for (int r = 0; r < 3; r++) tRole[r] = -1;
+  bool byAddr = false;
+  for (int r = 0; r < 3; r++) if (TS_A[r].length() == 16) { byAddr = true; for (int i = 0; i < tCount; i++) if (addrHex(tAddr[i]).equalsIgnoreCase(TS_A[r])) tRole[r] = i; }
+  if (byAddr) return;
+  if (tCount >= 1) tRole[0] = 0;
+  if (tCount >= 2) { tRole[1] = 1; if (T_SWAP) { tRole[0] = 1; tRole[1] = 0; } }
+  if (tCount >= 3) tRole[2] = 2;
+}
+uint8_t tempFound() { uint8_t m = 0; for (int r = 0; r < 3; r++) if (tRole[r] >= 0) m |= (r == 0 ? 1 : r == 2 ? 2 : 4); return m; }   // Cfg tsNeed 비트: 1 TS1·2 TS2·4 온수
 void tempBegin() {
   ds.begin(); ds.setResolution(12); ds.setWaitForConversion(false);
   tCount = 0;
-  for (int i = 0; i < ds.getDeviceCount() && tCount < 2; i++) if (ds.getAddress(tAddr[tCount], i)) tCount++;
+  for (int i = 0; i < ds.getDeviceCount() && tCount < 3; i++) if (ds.getAddress(tAddr[tCount], i)) tCount++;
+  tempRoles();
   Serial.printf("온도센서 %d개\n", tCount);
 }
 void tempTick(uint32_t ms) {   // 2초마다 변환 요청, 0.8초 뒤 읽기 (판정을 막지 않음)
@@ -381,10 +407,9 @@ void tempTick(uint32_t ms) {   // 2초마다 변환 요청, 0.8초 뒤 읽기 (�
   if (!tPending && ms - tReqMs >= 2000) { ds.requestTemperatures(); tReqMs = ms; tPending = true; return; }
   if (tPending && ms - tReqMs >= 800) {
     tPending = false;
-    float v[2] = {NAN, NAN};
+    float v[3] = {NAN, NAN, NAN};
     for (int i = 0; i < tCount; i++) { float x = ds.getTempC(tAddr[i]); v[i] = (x <= -100 || x >= 84.9f) ? NAN : x; }  // -127: 끊김, 85: 변환 전 값
-    int ic = T_SWAP ? 1 : 0, ih = 1 - ic;
-    tcNow = v[ic]; thNow = tCount > 1 ? v[ih] : NAN;
+    tcNow = tRole[0] >= 0 ? v[tRole[0]] : NAN; thNow = tRole[1] >= 0 ? v[tRole[1]] : NAN; t2Now = tRole[2] >= 0 ? v[tRole[2]] : NAN;
   }
 }
 
@@ -488,7 +513,7 @@ void sendAlert(uint8_t a, uint32_t t, float info, float rate) {
   s += "]";
   String b = String("{\"type\":\"") + ALERT_NAME[a] + "\",\"t\":" + t + ",\"p\":" + num(pNow) + ",\"q\":" + num(qNow) +
              ",\"st\":\"" + stName(core.st) + "\",\"valve\":\"" + (valveIsOpen ? "open" : "closed") + "\",\"info\":" + num(info, 3) +
-             ",\"away\":" + (C.away ? "true" : "false") + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) +
+             ",\"away\":" + (C.away ? "true" : "false") + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"t2\":" + num(t2Now, 1) + ",\"q2\":" + num(q2Now) +
              ((a == AL_PRESS_RISE || a == AL_TEMP_UNSURE) ? ",\"adm\":true" : "") +
              (alertLoc(a) ? String(",\"loc\":\"") + LOC_NAME[alertLoc(a)] + "\"" : String("")) +   // 누수 의심 위치(1차 규칙)
              (rate > 0 ? ",\"rate\":" + num(rate, 3) : String("")) + ",\"flowPos\":" + (int)core.c.flowPos + ",\"wave\":" + s + "}";
@@ -498,31 +523,44 @@ void sendAlert(uint8_t a, uint32_t t, float info, float rate) {
 
 // 3분 시험 결과 한 건: 시작·길이·잠근 압력·끝 압력·결과·잠긴 동안 보충수 초. 압력 곡선은 /sec 에 1초로 있음
 void sendTest(uint32_t t, uint32_t t0, float p0, uint32_t heat, const Out& o) {
-  static const char* R[] = {"cancel", "pass", "leak", "unsure"};   // cancel: 수전 사용 등으로 취소
-  const char* res = (core.lastResT == t && core.lastRes <= 3) ? R[core.lastRes] : R[0];
+  static const char* R[] = {"cancel", "pass", "leak", "unsure", "boiler"};   // cancel: 수전 사용 등으로 취소, boiler: 압력이 보일러 압력 근처에서 멈춤(보충수)
+  const char* res = (core.lastResT == t && core.lastRes <= 4) ? R[core.lastRes] : R[0];
   float dur = (float)(t - t0);
   String b = String("{\"t\":") + t0 + ",\"dur\":" + (uint32_t)dur + ",\"res\":\"" + res + "\",\"p0\":" + num(p0, 3) +
              ",\"p\":" + num(pNow, 3) + ",\"rate\":" + num(dur > 0 ? (p0 - pNow) / dur * 60.0f : 0, 4) +
-             ",\"heatSec\":" + heat + ",\"flowPos\":" + (int)core.c.flowPos + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) +
+             ",\"heatSec\":" + heat + ",\"flowPos\":" + (int)core.c.flowPos + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"t2\":" + num(t2Now, 1) +
              ",\"away\":" + (C.away ? "true" : "false") + ",\"next\":\"" + stName(core.st) + "\"}";
   db("PUT", "/leak/" + code + "/tests/" + String(t0), b);
 }
 
 // 흐름 한 번(물 쓰기 한 번) 기록: 시작·길이·양·최대·수전 신호로 시작했는지. 변기 샘(일정 간격 소량)·보충수 패턴 분석용
-struct { bool on = false; uint32_t t0 = 0, last = 0; float L = 0, peak = 0; bool sig = false, closed = false; } FE;
+struct { bool on = false; uint32_t t0 = 0, last = 0; float L = 0, peak = 0, L2 = 0; bool sig = false, closed = false; } FE;   // L2: 같은 동안 F2(보일러)로 간 양
 void flowEpisode(uint32_t t) {
   if (flowWave()) { FE.on = false; return; }                     // 압력 파형 방식은 유량을 못 재므로 안 남김
   if (qNow >= core.c.qMin) {
-    if (!FE.on) { FE.on = true; FE.t0 = t; FE.L = 0; FE.peak = 0; FE.sig = core.startHadSig; FE.closed = false; }
-    FE.L += qNow / 60.0f; if (qNow > FE.peak) FE.peak = qNow; FE.last = t; if (!valveIsOpen) FE.closed = true;
+    if (!FE.on) { FE.on = true; FE.t0 = t; FE.L = 0; FE.L2 = 0; FE.peak = 0; FE.sig = core.startHadSig; FE.closed = false; }
+    FE.L += qNow / 60.0f; if (!isnan(q2Now)) FE.L2 += q2Now / 60.0f; if (qNow > FE.peak) FE.peak = qNow; FE.last = t; if (!valveIsOpen) FE.closed = true;
   } else if (FE.on && t - FE.last >= 10) {
     FE.on = false;
     String b = String("{\"t\":") + FE.t0 + ",\"dur\":" + (FE.last - FE.t0 + 1) + ",\"L\":" + num(FE.L, 2) + ",\"peak\":" + num(FE.peak, 2) +
-               ",\"sig\":" + (FE.sig ? "true" : "false") + ",\"closed\":" + (FE.closed ? "true" : "false") + "}";   // closed: 밸브가 잠긴 동안 흐름(보충수)
+               ",\"sig\":" + (FE.sig ? "true" : "false") + ",\"closed\":" + (FE.closed ? "true" : "false") +
+               (isnan(q2Now) ? String("") : String(",\"L2\":") + num(FE.L2, 2)) +
+               (core.mkKindT && core.mkKindT + 15 >= t ? String(",\"boiler\":\"") + (core.mkKind == 1 ? "makeup" : "hot") + "\"" : String("")) + "}";   // F2 판정(보충수/온수)   // closed: 밸브가 잠긴 동안 흐름(보충수)
     db("PUT", "/leak/" + code + "/flows/" + String(FE.t0), b);
   }
 }
 
+// 온도센서 목록: [{"a":주소,"r":역할(ts1·hot·ts2·없음),"c":온도}] → 기사가 손으로 데워 보며 역할을 정함
+String tsList() {
+  static const char* RN[3] = {"ts1", "hot", "ts2"};
+  String s = "[";
+  for (int i = 0; i < tCount; i++) {
+    const char* r = ""; for (int k = 0; k < 3; k++) if (tRole[k] == i) r = RN[k];
+    float x = ds.getTempC(tAddr[i]); if (x <= -100 || x >= 84.9f) x = NAN;
+    if (i) s += ","; s += String("{\"a\":\"") + addrHex(tAddr[i]) + "\",\"r\":\"" + r + "\",\"c\":" + num(x, 1) + "}";
+  }
+  return s + "]";
+}
 void sendStatus(uint32_t t) {
   String b = String("{\"t\":") + t + ",\"p\":" + num(pNow) + ",\"q\":" + num(qNow) + ",\"st\":\"" + stName(core.st) +
              "\",\"valve\":\"" + (valveIsOpen ? "open" : "closed") + "\",\"lastTest\":" + core.lastTestPass +
@@ -533,7 +571,10 @@ void sendStatus(uint32_t t) {
              ",\"vRuns\":" + vRuns + ",\"vFault\":" + vFault + ",\"vLastMs\":" + vLastMs +
              ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone +
              ",\"vType\":" + V_TYPE + ",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pulses\":" + fp.total +
-             ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + ",\"flowPos\":" + (int)core.c.flowPos + "}";
+             ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + ",\"flowPos\":" + (int)core.c.flowPos +
+             ",\"t2\":" + num(t2Now, 1) + ",\"q2\":" + num(q2Now) + ",\"pulses2\":" + fp2.total + ",\"noAnsLock\":" + (int)core.c.noAnsLock +
+             ",\"tsNeed\":" + (int)core.c.tsNeed + ",\"ts\":" + tsList() +
+             ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt + "}";
   db("PUT", "/leak/" + code + "/st", b);
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
@@ -559,6 +600,8 @@ void sendSec() {
   if (secLog.anyQ()) { b += ",\"q\":["; for (int i = 0; i < secLog.n; i++) { if (i) b += ","; b += (int)secLog.q[i]; } b += "]"; }   // 유량 L/분×100 (흐른 초가 있을 때만)
   if (!isnan(secLog.tc0)) b += ",\"tc\":" + num(secLog.tc0, 1);
   if (!isnan(secLog.th0)) b += ",\"th\":" + num(secLog.th0, 1);
+  if (!isnan(secLog.t20)) b += ",\"t2\":" + num(secLog.t20, 1);
+  if (secLog.anyQ2()) { b += ",\"q2\":["; for (int i = 0; i < secLog.n; i++) { if (i) b += ","; b += (int)secLog.q2[i]; } b += "]"; }   // F2 L/분×100, -1 = 값 없음
   b += "}";
   int r = db("PUT", "/leak/" + code + "/sec/" + String(secLog.t0), b);
   if (r != 200) secLog.lost += secLog.n;            // 와이파이 끊김 등: 버리고 개수만 셈(상태에 보고)
@@ -601,7 +644,22 @@ void pullCfg() {
     if (fs >= 0 && fs <= 2 && fs != nv.getUChar("flowSrc", FLOW_SRC)) { nv.putUChar("flowSrc", fs); Serial.printf("유량 출처 %d → 다시 켤 때 적용\n", fs); }
   }
   fp.ppl = jnum(js, "flowPpl", fp.ppl);
-  { int fp2 = (int)jnum(js, "flowPos", core.c.flowPos); if (fp2 >= 0 && fp2 <= 1 && fp2 != core.c.flowPos) { core.c.flowPos = fp2; nv.putUChar("flowPos", fp2); } }
+  { int fpos = (int)jnum(js, "flowPos", core.c.flowPos); if (fpos >= 0 && fpos <= 2 && fpos != core.c.flowPos) { core.c.flowPos = fpos; nv.putUChar("flowPos", fpos); } }
+  // 12/17 저녁: 무응답 잠금(고객 선택, 저장 — 서버가 안 닿아도 켤 때 씀), F2, 보충수, TS2
+  { int na = (int)jnum(js, "noAnsLock", core.c.noAnsLock); if (na >= 0 && na <= 3 && na != core.c.noAnsLock) { core.c.noAnsLock = na; nv.putUChar("noAnsLock", na); } }
+  c.bigLeakLpm = jnum(js, "bigLeakLpm", c.bigLeakLpm); c.awayUseLock = jnum(js, "awayUseLock", c.awayUseLock) != 0;
+  F2_ON = jnum(js, "f2", F2_ON) != 0; fp2.ppl = jnum(js, "flow2Ppl", fp2.ppl);
+  c.mkMaxSec = jnum(js, "mkMaxSec", c.mkMaxSec); c.mkMaxL = jnum(js, "mkMaxL", c.mkMaxL); c.mkDiff = jnum(js, "mkDiff", c.mkDiff);
+  c.mkLearnDays = jnum(js, "mkLearnDays", c.mkLearnDays); c.mkMinN = jnum(js, "mkMinN", c.mkMinN); c.mkAbsN = jnum(js, "mkAbsN", c.mkAbsN);
+  c.mkMinL = jnum(js, "mkMinL", c.mkMinL); c.mkAbsL = jnum(js, "mkAbsL", c.mkAbsL); c.mkHidN = jnum(js, "mkHidN", c.mkHidN);
+  c.hotSec = jnum(js, "hotSec", c.hotSec); c.hotFrac = jnum(js, "hotFrac", c.hotFrac);
+  c.leakFloor = jnum(js, "leakFloor", c.leakFloor); c.boilMaxP = jnum(js, "boilMaxP", c.boilMaxP); c.flatDrop = jnum(js, "flatDrop", c.flatDrop);
+  { uint32_t fs = jnum(js, "flatSec", c.flatSec); if (fs >= 5 && fs <= 31) c.flatSec = fs; }   // 지켜보기 기록이 32초라서
+  c.obsMaxSec = jnum(js, "obsMaxSec", c.obsMaxSec); c.tempFaultSec = jnum(js, "tempFaultSec", c.tempFaultSec);
+  { int tn = (int)jnum(js, "tsNeed", -1); if (tn >= 0 && tn <= 7 && tn != core.c.tsNeed) { core.c.tsNeed = tn; nv.putUChar("tsNeed", tn); } }
+  { static const char* K[3] = {"ts1", "tsH", "ts2"}; bool ch = false;
+    for (int r = 0; r < 3; r++) { String a = jstr(js, K[r]); if (a.length() == 16 && a != TS_A[r]) { TS_A[r] = a; nv.putString(K[r], a); ch = true; } }
+    if (ch) tempRoles(); }
   c.heatSec = jnum(js, "heatSec", c.heatSec); c.heatTests = jnum(js, "heatTests", c.heatTests); c.heatDayHits = jnum(js, "heatDayHits", c.heatDayHits); c.splitMaxLpm = jnum(js, "splitMaxLpm", c.splitMaxLpm);
   c.coldLockedSec = jnum(js, "coldLockedSec", c.coldLockedSec); c.trickleLearnSec = jnum(js, "trickleLearnSec", c.trickleLearnSec);
   c.fixMaxL = jnum(js, "fixMaxL", c.fixMaxL); c.fixMinSec = jnum(js, "fixMinSec", c.fixMinSec); c.fixMaxSec = jnum(js, "fixMaxSec", c.fixMaxSec);
@@ -746,7 +804,9 @@ void setup() {
   V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW);
   FLOW_SRC = nv.getUChar("flowSrc", FLOW_SRC); if (FLOW_SRC > 2) FLOW_SRC = 1;
   V_TYPE = nv.getUChar("vType", V_TYPE); if (V_TYPE > 1) V_TYPE = 1;
-  core.c.flowPos = nv.getUChar("flowPos", 0); if (core.c.flowPos > 1) core.c.flowPos = 0;   // 유량센서 위치(0 밸브 뒤, 1 밸브·보일러 분기 앞)
+  core.c.flowPos = nv.getUChar("flowPos", 2); if (core.c.flowPos > 2) core.c.flowPos = 2;   // 유량센서 위치(0 밸브 뒤, 1 밸브·보일러 분기 앞, 2 보일러 분기 밸브 뒤+F2, 12/17 기본)
+  core.c.noAnsLock = nv.getUChar("noAnsLock", 0); if (core.c.noAnsLock > 3) core.c.noAnsLock = 0;   // 무응답 큰 누수 잠금(고객 선택). 0 안 고름 = 알림만
+  { static const char* K[3] = {"ts1", "tsH", "ts2"}; for (int r = 0; r < 3; r++) TS_A[r] = nv.getString(K[r], ""); }
   valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호). AT12-3T는 꺼짐 = 열림
   pinMode(PIN_DE, OUTPUT); digitalWrite(PIN_DE, LOW);
   analogReadResolution(12);
@@ -772,6 +832,11 @@ void setup() {
   if (FLOW_SRC == 2) mb.begin(MB_BAUD, SERIAL_8N1, PIN_RX, PIN_TX);
   flowBegin();
   tempBegin();
+  {   // 있어야 할 온도센서: 저장값(서버 cfg tsNeed)이 없으면 처음 켤 때 찾은 센서로 정하고 저장 → 나중에 빠지면 temp_fault
+    uint8_t tn = nv.getUChar("tsNeed", 255);
+    if (tn > 7) { tn = tempFound(); nv.putUChar("tsNeed", tn); }
+    core.c.tsNeed = tn;
+  }
   adcBegin();
   if (!joinWifi(20000)) startPortal(10);
   configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
@@ -810,6 +875,8 @@ void loop() {
     uint32_t pulses = flowTake();
     float qp = fp.update(pulses);                      // 펄스 → L/분, 센서를 아직 못 봤으면 -2
     qNow = FLOW_SRC == 2 ? readFlow() : (FLOW_SRC == 1 && fp.seen ? qp : 0); pNow = takeP();
+    { float qb = fp2.update(flowTake2());               // F2: 보일러 급수관. flowPos 2·펄스 방식·꽂음일 때만 값, 아니면 NAN
+      q2Now = (core.c.flowPos == 2 && FLOW_SRC == 1 && F2_ON && pcOk2) ? (fp2.seen ? qb : 0.0f) : NAN; }
     // 파형 기준은 밸브 상태에 따라 다름 (잠기면 배관이 단단해져 같은 수전도 압력 변화가 큼)
     sd.openThr = sd.closeThr = valveIsOpen ? core.c.openThrOpen : core.c.openThrClosed;
     Sig sigs[8]; int ns;
@@ -836,7 +903,7 @@ void loop() {
       Inputs in;
       in.t = t; in.hour = lt.tm_hour; in.q = qNow; in.p = pNow;
       in.away = C.away; in.trickle = C.trickle; in.trickleLpm = C.trickleLpm;
-      in.tc = tcNow; in.th = thNow;
+      in.tc = tcNow; in.th = thNow; in.t2 = t2Now; in.q2 = q2Now;
       in.cmdOpen = C.openReq && C.openReq != doneOpen; if (in.cmdOpen) doneOpen = C.openReq;
       in.cmdTest = C.testReq && C.testReq != doneTest; if (in.cmdTest) doneTest = C.testReq;
       in.ack = C.ackReq && C.ackReq != doneAck; if (in.ack) doneAck = C.ackReq;
@@ -882,8 +949,8 @@ void loop() {
       bool idle = qNow < core.c.qZero;
       bool logNow = SEC_ON && (idle || !valveIsOpen || vMoving || (vDoneMs && millis() - vDoneMs < 60000));
       if (secLog.needFlush(t, logNow, valveIsOpen)) sendSec();
-      if (logNow) { secLog.add(t, pNow, qNow, valveIsOpen, core.st, tcNow, thNow); if (secLog.full()) sendSec(); }
-      secLog.ring(t, pNow, qNow);
+      if (logNow) { secLog.add(t, pNow, qNow, valveIsOpen, core.st, tcNow, thNow, q2Now, t2Now); if (secLog.full()) sendSec(); }
+      secLog.ring(t, pNow, qNow, q2Now);
     }
   }
 

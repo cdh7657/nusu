@@ -48,6 +48,9 @@ const W2 = {
   cold_locked: ["🥶 밸브가 잠긴 채 배관이 아주 차가워요", "얼 수 있어요. 앱에서 '밸브 열기'를 누르거나 출동 접수를 골라 주세요."],
   fixture_leak: ["💧 물을 안 쓰는데 일정한 간격으로 조금씩 물이 들어가요", "변기 물탱크나 수전이 새는 것 같아요. 변기 물이 계속 흐르는지 확인해 주세요."],
   heat_leak: ["💧 보일러에 물이 계속 들어가요 (난방배관 누수 의심)", "보충수는 필요할 때만 잠깐 들어가야 해요. 난방배관·분배기 점검이 필요해요. 접수해 주세요."],
+  // 12/17 저녁: 보일러 급수 분기 밸브 뒤 + F2, TS2
+  hot_leak: ["🚨 온수를 안 쓰는데 보일러로 물이 계속 들어가요 (온수 배관 누수 의심)", "쓰는 중인지 눌러서 알려 주세요. 안 쓰시면 '안 써요'를 누르면 잠그고 점검해요. 잠그면 온수와 난방 보충수도 같이 끊겨요.", "밸브를 잠갔어요. 온수와 난방 보충수도 같이 끊겼어요. 눌러서 확인해 주세요."],
+  temp_fault: ["⚠️ 배관 온도센서가 안 읽혀요", "동파 알림을 못 할 수 있어요. 겨울에는 빨리 점검해야 해요. 접수해 주세요."],
   press_rise: ["[관리자] 잠긴 동안 압력이 올라요", "온도로 설명되지 않는 상승. 바깥 노출 배관 결빙 또는 온수기 가열일 수 있음"],
   temp_unsure: ["[관리자] 온도 변화로 점검 판정 보류", "잠금 점검 중 배관 온도가 크게 변해 다시 점검함. 반복되면 온도센서 위치·온수 센서 확인"],
 };
@@ -350,8 +353,12 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "valveTimeoutMs", "valveRunMs", "valveSettleMs", "valveMa", "vFb", "vSwap", "vinMin", "vinDiv", "openCheckSec",
      "testEverySec", "testQuietSec", "qZero", "noTestSec", "fastDrop", "idleCloseAwaySec",
      // LK-2.3b 벤치판: 밸브 종류·릴레이 트리거, 유량 출처·펄스/L, 물 안 쓸 때 1초 기록
-     "vType", "vActLow", "flowSrc", "flowPpl", "secLog", "secBatch"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
+     "vType", "vActLow", "flowSrc", "flowPpl", "secLog", "secBatch",
+     // 12/17 저녁: 무응답 큰 누수 잠금(고객 선택 0 안 고름·1 10분·2 30분·3 안 잠금), F2 보충수·온수, TS2·온도센서 고장
+     "noAnsLock", "bigLeakLpm", "awayUseLock", "f2", "flow2Ppl", "mkMaxSec", "mkMaxL", "mkDiff", "mkLearnDays", "mkMinN", "mkAbsN", "mkMinL", "mkAbsL", "mkHidN",
+     "hotSec", "hotFrac", "leakFloor", "boilMaxP", "flatDrop", "flatSec", "obsMaxSec", "tsNeed", "tempFaultSec"].forEach((k) => { if (typeof b[k] === "number") up[k] = b[k]; });
     if (b.mode === "prv" || b.mode === "basic") up.mode = b.mode;
+    ["ts1", "tsH", "ts2"].forEach((k) => { if (typeof b[k] === "string" && /^[0-9A-Fa-f]{16}$/.test(b[k])) up[k] = b[k].toUpperCase(); });   // 온도센서 역할별 주소
     if (typeof b.freezeWarn === "boolean") up.freezeWarn = b.freezeWarn;
     if (dev.length !== 10 || !Object.keys(up).length) { res.status(400).json({ err: "cfg" }); return; }
     await db.ref(`leak/${dev}/cfg`).update(up); res.json({ ok: true, up }); return;
