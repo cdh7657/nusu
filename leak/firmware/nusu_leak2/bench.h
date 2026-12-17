@@ -51,24 +51,36 @@ struct FlowPulse {
 // 값은 mbar 정수(int16, 0.001bar). 압력 오류는 -32768 → 올릴 때 null
 struct SecLog {
   static const int MAX = 300;      // 5분
-  int16_t v[MAX]; int n = 0;
+  static const int PRE = 10;       // 기록을 시작할 때 앞에 붙일 직전 10초(잠금 전 압력)
+  int16_t v[MAX]; int16_t q[MAX]; int n = 0;   // v: 압력 mbar, q: 유량 L/분×100
   uint32_t t0 = 0, last = 0;
   bool vOpen = true; uint8_t st = 0;
+  float tc0 = NAN, th0 = NAN;      // 묶음 첫 초의 배관 온도
   uint16_t batch = 60;             // 이만큼 모이면 올림(초, cfg secBatch)
   uint32_t lost = 0;               // 올리지 못하고 버린 값 수(상태 보고용)
+  int16_t pv[PRE], pq[PRE]; uint32_t pt[PRE]; int pi = 0;   // 기록 안 하는 동안에도 늘 채우는 직전 10초
 
-  // 이번 1초 값을 넣기 전에 지금까지 묶음을 올려야 하는지
-  bool needFlush(uint32_t t, bool idle, bool valveOpen) const {
+  static int16_t mb(float p) { int32_t m = (p < 0 || isnan(p)) ? -32768 : (int32_t)lrintf(p * 1000.0f); return (int16_t)(m > 32767 ? 32767 : m); }
+  static int16_t cq(float x) { int32_t m = (x < 0 || isnan(x)) ? -1 : (int32_t)lrintf(x * 100.0f); return (int16_t)(m > 32767 ? 32767 : m); }
+  // 매초 부름(기록 여부와 상관없이)
+  void ring(uint32_t t, float p, float qq) { pt[pi] = t; pv[pi] = mb(p); pq[pi] = cq(qq); pi = (pi + 1) % PRE; }
+  // 이번 1초 값을 넣기 전에 지금까지 묶음을 올려야 하는지 (logNow: 지금 기록할 때인지)
+  bool needFlush(uint32_t t, bool logNow, bool valveOpen) const {
     if (!n) return false;
-    return !idle || t != last + 1 || valveOpen != vOpen;
+    return !logNow || t != last + 1 || valveOpen != vOpen;
   }
-  void add(uint32_t t, float p, bool valveOpen, uint8_t state) {
-    if (!n) { t0 = t; vOpen = valveOpen; st = state; }
+  void add(uint32_t t, float p, float qq, bool valveOpen, uint8_t state, float tc = NAN, float th = NAN) {
+    if (!n) {
+      t0 = t; vOpen = valveOpen; st = state; tc0 = tc; th0 = th;
+      // 새 묶음이면 바로 앞 초들(링)이 이어져 있는 만큼 앞에 붙임 → 잠금 직전 압력이 남음
+      int k = 0; while (k < PRE && k < MAX - 1) { int i = (pi + PRE - 1 - k) % PRE; if (pt[i] != t - 1 - k || pt[i] <= last) break; k++; }   // 이미 올린 초는 다시 안 붙임
+      for (int m = k; m >= 1; m--) { int i = (pi + PRE - m) % PRE; v[n] = pv[i]; q[n] = pq[i]; n++; }
+      t0 = t - k;
+    }
     if (n >= MAX) return;          // 호출 쪽이 full()이면 먼저 올림
-    int32_t m = (p < 0 || isnan(p)) ? -32768 : (int32_t)lrintf(p * 1000.0f);
-    if (m > 32767) m = 32767;
-    v[n++] = (int16_t)m; last = t;
+    v[n] = mb(p); q[n] = cq(qq); n++; last = t;
   }
+  bool anyQ() const { for (int i = 0; i < n; i++) if (q[i] > 0) return true; return false; }
   bool full() const { return n >= (batch < MAX ? (batch ? batch : 1) : MAX); }
   void clear() { n = 0; }
 };

@@ -4,10 +4,16 @@
    - 밸브: 분리형 구동기 밸콘 AT12-3T + 볼밸브(cfg vType=1, 기본). 릴레이1(GPIO4) 하나만 씀, NC1 → 구동기 흰색.
            릴레이 꺼짐 = 열림, 켜짐 = 닫힘. 잠근 동안 릴레이를 계속 켜 둠(예전 판은 6초 뒤 꺼서 다시 열렸음).
            옛 일체형 3선식은 cfg vType=0 (예전 동작 그대로)
-   - 잠금 원칙: 잠금 시험에서 누수로 판정돼도 다시 열고 알림(core.h autoProtect 기본 끔). 잠금 유지는 고객이 앱에서 고름
+   - 잠금 원칙: 잠금 시험에서 누수로 판정돼도 다시 열고 알림(core.h autoProtect 기본 끔). 잠금 유지는 고객이 앱에서 고름.
+           단 집 비움 중 누수는 잠근 채 둠(12/17). 잠긴 채 배관 3℃ 밑이면 알림만(cold_locked), 자동으로 열지 않음
+   - 보일러 급수는 밸브 앞에서 분기(설치 전제). 유량센서 위치 cfg flowPos: 0 밸브 뒤, 1 밸브·보일러 분기 앞(보충수 감시 heat_leak)
+   - 물 틀어둠: 켠 뒤 2분 흐름을 배워 그보다 늘어난 흐름만 봄. 센서가 못 보는 양이면 "틀어 둔 물 멈춤" 알림은 끔
+   - 누수 위치 분석용 원자료(12/17): 알림에 의심 위치 loc(house_pipe·fixture·heating)와 압력 하락 속도 rate,
+           시험 한 번마다 /tests, 흐름 한 번마다 /flows, 1초 기록은 잠금 전후·잠긴 동안도 남김(유량·배관 온도 포함)
    - 유량센서 YF-B1(펄스, GPIO7, 펄스 카운터). 펄스가 한 번 들어온 뒤부터 유량으로 물 사용을 판단하고,
            그 전(센서 안 꽂음)에는 예전처럼 압력 파형으로 판단 → 센서 없이 먼저 벤치를 해도 설정을 바꿀 필요 없음 (cfg flowSrc)
    - 물 안 쓸 때 압력 1초 기록 → /leak/{코드}/sec/{시작시각} 에 60초씩 묶어 올림 (cfg secLog, secBatch)
+           잠금 시험 앞 10초·잠긴 동안·밸브가 움직인 뒤 1분도 남김
    - 핀: GPIO7은 유량 펄스 전용(밸브 끝 접점은 vFb=1이고 flowSrc가 펄스가 아닐 때만). 끝 접점을 안 쓰면 GPIO7·8 내부 풀업 안 검
   LK-2.3 (12/3 기초형: 유량계·슈퍼캡 없이 압력센서 + 전동볼밸브만. cfg noFlow=1 기본)
    - 유량계 없음: 수전 열림·닫힘 압력 파형으로 "물 쓰는 중"을 판단 → 조용한 10분 뒤 3분 압력시험
@@ -287,7 +293,7 @@ uint8_t vFault = 0;               // 0 정상, 1 잠근 뒤에도 흐름, 3 고�
 uint32_t vRuns = 0, vLastMs = 0;  // 구동 횟수, 마지막 구동 시간(ms) — 수명·고착 전조 기록
 uint32_t nowEpoch();
 void capRequest(const char*, uint32_t, uint16_t, uint16_t, uint8_t, uint32_t, bool);
-void sendAlert(uint8_t a, uint32_t t, float info);
+void sendAlert(uint8_t a, uint32_t t, float info, float rate = 0);
 bool fbOpen() { return digitalRead(PIN_FB_OPEN) == LOW; }
 bool fbClosed() { return digitalRead(PIN_FB_CLOSED) == LOW; }
 void vOut(int pin, bool on) { digitalWrite(pin, (on != V_ACT_LOW) ? HIGH : LOW); }
@@ -327,6 +333,7 @@ void valveTick(uint32_t ms) {
 bool valveSettling(uint32_t ms) { return vMoving || (vDoneMs && ms - vDoneMs < VALVE_SETTLE_MS); }
 // 잠근 뒤 1초마다: 유량이 5초 이어지면 밸브가 덜 잠긴 것(유량계가 밸브 앞이라 바로 보임) → 열고 알림
 void valveCheckClosed(uint32_t ms, float q, uint32_t t) {
+  if (core.c.flowPos == 1) { vChkClose = false; return; }   // 유량센서가 밸브 앞이면 잠근 뒤 흐름은 보일러 보충수일 수 있어 덜 잠김 판정 못 함
   if (!vChkClose || vMoving || valveIsOpen || (int32_t)(ms - vChkFrom) < 0) return;
   if (q >= core.c.qMin) { if (++vChkN >= 5) {
       vChkClose = false; vFault = 1;
@@ -475,16 +482,45 @@ void kLoad() { KSave k; if (nv.getBytes("kl", &k, sizeof(k)) == sizeof(k)) { cor
 
 const char* stName(uint8_t s) { static const char* N[] = {"open", "hold", "closed_ok", "leak_held", "override"}; return s < 5 ? N[s] : "?"; }
 
-void sendAlert(uint8_t a, uint32_t t, float info) {
+void sendAlert(uint8_t a, uint32_t t, float info, float rate) {
   String s = "[";
   int i0 = snipI; for (int i = 0; i < SNIP; i++) { if (i) s += ","; s += String(snip[(i0 + i) % SNIP], 3); }
   s += "]";
   String b = String("{\"type\":\"") + ALERT_NAME[a] + "\",\"t\":" + t + ",\"p\":" + num(pNow) + ",\"q\":" + num(qNow) +
              ",\"st\":\"" + stName(core.st) + "\",\"valve\":\"" + (valveIsOpen ? "open" : "closed") + "\",\"info\":" + num(info, 3) +
              ",\"away\":" + (C.away ? "true" : "false") + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) +
-             ((a == AL_PRESS_RISE || a == AL_TEMP_UNSURE) ? ",\"adm\":true" : "") + ",\"wave\":" + s + "}";
+             ((a == AL_PRESS_RISE || a == AL_TEMP_UNSURE) ? ",\"adm\":true" : "") +
+             (alertLoc(a) ? String(",\"loc\":\"") + LOC_NAME[alertLoc(a)] + "\"" : String("")) +   // 누수 의심 위치(1차 규칙)
+             (rate > 0 ? ",\"rate\":" + num(rate, 3) : String("")) + ",\"flowPos\":" + (int)core.c.flowPos + ",\"wave\":" + s + "}";
   int r = db("POST", "/leak/" + code + "/alerts", b);
   Serial.printf("[알림] %s → %d\n", ALERT_NAME[a], r);
+}
+
+// 3분 시험 결과 한 건: 시작·길이·잠근 압력·끝 압력·결과·잠긴 동안 보충수 초. 압력 곡선은 /sec 에 1초로 있음
+void sendTest(uint32_t t, uint32_t t0, float p0, uint32_t heat, const Out& o) {
+  static const char* R[] = {"cancel", "pass", "leak", "unsure"};   // cancel: 수전 사용 등으로 취소
+  const char* res = (core.lastResT == t && core.lastRes <= 3) ? R[core.lastRes] : R[0];
+  float dur = (float)(t - t0);
+  String b = String("{\"t\":") + t0 + ",\"dur\":" + (uint32_t)dur + ",\"res\":\"" + res + "\",\"p0\":" + num(p0, 3) +
+             ",\"p\":" + num(pNow, 3) + ",\"rate\":" + num(dur > 0 ? (p0 - pNow) / dur * 60.0f : 0, 4) +
+             ",\"heatSec\":" + heat + ",\"flowPos\":" + (int)core.c.flowPos + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) +
+             ",\"away\":" + (C.away ? "true" : "false") + ",\"next\":\"" + stName(core.st) + "\"}";
+  db("PUT", "/leak/" + code + "/tests/" + String(t0), b);
+}
+
+// 흐름 한 번(물 쓰기 한 번) 기록: 시작·길이·양·최대·수전 신호로 시작했는지. 변기 샘(일정 간격 소량)·보충수 패턴 분석용
+struct { bool on = false; uint32_t t0 = 0, last = 0; float L = 0, peak = 0; bool sig = false, closed = false; } FE;
+void flowEpisode(uint32_t t) {
+  if (flowWave()) { FE.on = false; return; }                     // 압력 파형 방식은 유량을 못 재므로 안 남김
+  if (qNow >= core.c.qMin) {
+    if (!FE.on) { FE.on = true; FE.t0 = t; FE.L = 0; FE.peak = 0; FE.sig = core.startHadSig; FE.closed = false; }
+    FE.L += qNow / 60.0f; if (qNow > FE.peak) FE.peak = qNow; FE.last = t; if (!valveIsOpen) FE.closed = true;
+  } else if (FE.on && t - FE.last >= 10) {
+    FE.on = false;
+    String b = String("{\"t\":") + FE.t0 + ",\"dur\":" + (FE.last - FE.t0 + 1) + ",\"L\":" + num(FE.L, 2) + ",\"peak\":" + num(FE.peak, 2) +
+               ",\"sig\":" + (FE.sig ? "true" : "false") + ",\"closed\":" + (FE.closed ? "true" : "false") + "}";   // closed: 밸브가 잠긴 동안 흐름(보충수)
+    db("PUT", "/leak/" + code + "/flows/" + String(FE.t0), b);
+  }
 }
 
 void sendStatus(uint32_t t) {
@@ -497,7 +533,7 @@ void sendStatus(uint32_t t) {
              ",\"vRuns\":" + vRuns + ",\"vFault\":" + vFault + ",\"vLastMs\":" + vLastMs +
              ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone +
              ",\"vType\":" + V_TYPE + ",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pulses\":" + fp.total +
-             ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + "}";
+             ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + ",\"flowPos\":" + (int)core.c.flowPos + "}";
   db("PUT", "/leak/" + code + "/st", b);
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
@@ -519,7 +555,11 @@ void sendSec() {
   b = String("{\"t\":") + secLog.t0 + ",\"n\":" + secLog.n + ",\"dt\":1,\"valve\":\"" + (secLog.vOpen ? "open" : "closed") +
       "\",\"st\":\"" + stName(secLog.st) + "\",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pm\":[";
   for (int i = 0; i < secLog.n; i++) { if (i) b += ","; if (secLog.v[i] == -32768) b += "null"; else b += (int)secLog.v[i]; }
-  b += "]}";
+  b += "]";
+  if (secLog.anyQ()) { b += ",\"q\":["; for (int i = 0; i < secLog.n; i++) { if (i) b += ","; b += (int)secLog.q[i]; } b += "]"; }   // 유량 L/분×100 (흐른 초가 있을 때만)
+  if (!isnan(secLog.tc0)) b += ",\"tc\":" + num(secLog.tc0, 1);
+  if (!isnan(secLog.th0)) b += ",\"th\":" + num(secLog.th0, 1);
+  b += "}";
   int r = db("PUT", "/leak/" + code + "/sec/" + String(secLog.t0), b);
   if (r != 200) secLog.lost += secLog.n;            // 와이파이 끊김 등: 버리고 개수만 셈(상태에 보고)
   secLog.clear();
@@ -561,6 +601,11 @@ void pullCfg() {
     if (fs >= 0 && fs <= 2 && fs != nv.getUChar("flowSrc", FLOW_SRC)) { nv.putUChar("flowSrc", fs); Serial.printf("유량 출처 %d → 다시 켤 때 적용\n", fs); }
   }
   fp.ppl = jnum(js, "flowPpl", fp.ppl);
+  { int fp2 = (int)jnum(js, "flowPos", core.c.flowPos); if (fp2 >= 0 && fp2 <= 1 && fp2 != core.c.flowPos) { core.c.flowPos = fp2; nv.putUChar("flowPos", fp2); } }
+  c.heatSec = jnum(js, "heatSec", c.heatSec); c.heatTests = jnum(js, "heatTests", c.heatTests); c.heatDayHits = jnum(js, "heatDayHits", c.heatDayHits); c.splitMaxLpm = jnum(js, "splitMaxLpm", c.splitMaxLpm);
+  c.coldLockedSec = jnum(js, "coldLockedSec", c.coldLockedSec); c.trickleLearnSec = jnum(js, "trickleLearnSec", c.trickleLearnSec);
+  c.fixMaxL = jnum(js, "fixMaxL", c.fixMaxL); c.fixMinSec = jnum(js, "fixMinSec", c.fixMinSec); c.fixMaxSec = jnum(js, "fixMaxSec", c.fixMaxSec);
+  c.fixMaxGap = jnum(js, "fixMaxGap", c.fixMaxGap); c.fixN = jnum(js, "fixN", c.fixN); c.fixJit = jnum(js, "fixJit", c.fixJit);
   SEC_ON = jnum(js, "secLog", SEC_ON) != 0; secLog.batch = jnum(js, "secBatch", secLog.batch);
   { int vt = (int)jnum(js, "vType", V_TYPE); if (vt >= 0 && vt <= 1 && vt != V_TYPE) { V_TYPE = vt; nv.putUChar("vType", vt); valveApply(); } }
   { bool al = jnum(js, "vActLow", V_ACT_LOW) != 0; if (al != V_ACT_LOW) { V_ACT_LOW = al; nv.putBool("vActLow", al); valveApply(); } }
@@ -701,6 +746,7 @@ void setup() {
   V_ACT_LOW = nv.getBool("vActLow", V_ACT_LOW);
   FLOW_SRC = nv.getUChar("flowSrc", FLOW_SRC); if (FLOW_SRC > 2) FLOW_SRC = 1;
   V_TYPE = nv.getUChar("vType", V_TYPE); if (V_TYPE > 1) V_TYPE = 1;
+  core.c.flowPos = nv.getUChar("flowPos", 0); if (core.c.flowPos > 1) core.c.flowPos = 0;   // 유량센서 위치(0 밸브 뒤, 1 밸브·보일러 분기 앞)
   valveCoast(); pinMode(PIN_V1, OUTPUT); pinMode(PIN_V2, OUTPUT); valveCoast();   // 출력 켜기 전에 꺼짐 값부터(로우 트리거 릴레이 보호). AT12-3T는 꺼짐 = 열림
   pinMode(PIN_DE, OUTPUT); digitalWrite(PIN_DE, LOW);
   analogReadResolution(12);
@@ -796,6 +842,8 @@ void loop() {
       in.ack = C.ackReq && C.ackReq != doneAck; if (in.ack) doneAck = C.ackReq;
       in.cmdClose = C.closeReq && C.closeReq != doneClose; if (in.cmdClose) doneClose = C.closeReq;
       uint8_t st0 = core.st;
+      uint32_t hT0 = core.stSince; float hP0 = core.p0; uint32_t hHeat = core.heatOn;   // 시험 기록용(판정 전 값)
+      core.c.flowReal = !flowWave();
       Out o = core.step(in, sigs, ns);
       if (o.act == ACT_CLOSE && valveIsOpen) valveCmd(false);
       if (o.act == ACT_OPEN && !valveIsOpen) { valveCmd(true); H.opens++; }
@@ -808,7 +856,9 @@ void loop() {
         else { fbOdd = 0; fbSent = 0; }
       }
       if (core.st != st0) { nv.putBool("held", core.st == ST_LEAK_HELD); sendStatus(t); }
-      for (int i = 0; i < o.na; i++) sendAlert(o.alerts[i], t, o.info);
+      for (int i = 0; i < o.na; i++) sendAlert(o.alerts[i], t, o.info, o.rate);
+      if (st0 == ST_HOLD && core.st != ST_HOLD) sendTest(t, hT0, hP0, hHeat, o);   // 3분 시험 한 번의 결과(누수 위치 분석용 원자료)
+      flowEpisode(t);
 
       // 수전 등록
       if (C.learnUntil > t) {
@@ -827,10 +877,13 @@ void loop() {
       if (!isnan(thNow) && thNow > H.thMax) H.thMax = thNow;
       if (valveIsOpen && lt.tm_hour >= 2 && lt.tm_hour < 5 && qNow >= 0 && qNow < H.qMinNight) H.qMinNight = qNow;
 
-      // 물 안 쓸 때 압력 1초 기록 (잠금 시험 3분 포함). 물을 쓰기 시작하거나 1초가 빠지거나 밸브가 바뀌면 묶음을 끊고 올림
+      // 1초 기록: 물 안 쓸 때 + 밸브가 잠겨 있거나 움직이는 동안 + 움직인 뒤 1분(잠금 전후 압력 곡선, 잠긴 동안 보충수 흐름).
+      //   묶음을 새로 시작하면 직전 10초를 앞에 붙임. 물을 쓰기 시작하거나 1초가 빠지거나 밸브가 바뀌면 묶음을 끊고 올림
       bool idle = qNow < core.c.qZero;
-      if (secLog.needFlush(t, idle, valveIsOpen)) sendSec();
-      if (SEC_ON && idle) { secLog.add(t, pNow, valveIsOpen, core.st); if (secLog.full()) sendSec(); }
+      bool logNow = SEC_ON && (idle || !valveIsOpen || vMoving || (vDoneMs && millis() - vDoneMs < 60000));
+      if (secLog.needFlush(t, logNow, valveIsOpen)) sendSec();
+      if (logNow) { secLog.add(t, pNow, qNow, valveIsOpen, core.st, tcNow, thNow); if (secLog.full()) sendSec(); }
+      secLog.ring(t, pNow, qNow);
     }
   }
 

@@ -34,8 +34,9 @@ const W2 = {
   residual: ["💧 수도를 잠근 뒤에도 물이 조금씩 흘러요", "변기·수전이 새는지 눌러서 확인해 주세요."],
   continuous: ["💧 물이 오래 계속 흐르고 있어요", "쓰는 중인지 눌러서 알려 주세요. 안 쓰시면 '안 써요'를 누르면 잠그고 점검해요.", "밸브를 잠갔어요. 눌러서 확인해 주세요."],
   away_use: ["🚨 집을 비운 동안 물이 흘렀어요", "눌러서 확인해 주세요. 잠그려면 '안 써요'를 눌러 주세요.", "밸브를 잠갔어요. 눌러서 확인해 주세요."],
-  hold_leak: ["🚨 물을 안 쓰는데 배관 압력이 빠져요 (누수)", "밸브를 잠가 두었어요. 쓰실 땐 앱에서 '밸브 열기'를 누르고 출동 접수해 주세요."],
-  closed_drop: ["🚨 잠가 둔 동안 압력이 빠졌어요 (누수 의심)", "밸브를 잠가 두었어요. 눌러서 확인해 주세요."],
+  // 12/16·17: 평소에는 시험 뒤 다시 열고 알림(고객이 잠그기를 고름), 집 비움 중이면 잠근 채 둠
+  hold_leak: ["🚨 물을 안 쓰는데 배관 압력이 빠져요 (누수)", "밸브는 다시 열어 두었어요. 새는 곳을 막으려면 앱에서 '잠그기'를 누르고 출동 접수해 주세요.", "집을 비운 동안이라 밸브를 잠가 두었어요. 쓰실 땐 앱에서 '밸브 열기'를 누르고 출동 접수해 주세요."],
+  closed_drop: ["🚨 잠가 둔 동안 압력이 빠졌어요 (누수 의심)", "눌러서 확인해 주세요.", "집을 비운 동안이라 밸브를 잠가 두었어요. 눌러서 확인해 주세요."],
   protect: ["🔒 대답이 없어 밸브를 잠갔어요", "물을 쓰실 땐 앱에서 '밸브 열기'를 눌러 주세요."],
   valve_fault: ["⚠️ 밸브가 제대로 안 열린 것 같아요", "물이 안 나오면 밸브 옆 손잡이로 직접 열고 접수해 주세요."],
   night_flow: ["💧 새벽에도 물이 조금씩 계속 흘러요 (3일째)", "미세누수일 수 있어요. 눌러서 확인해 주세요."],
@@ -44,6 +45,9 @@ const W2 = {
   cold: ["🥶 보일러실 배관이 아주 차가워요", "보일러·난방이 꺼졌을 수 있어요. 확인해 주세요."],
   trickle_stop: ["🥶 틀어 둔 물이 멈췄어요", "배관이 얼었을 수 있어요. 직접 잠그셨다면 앱에서 '물 틀어둠'을 꺼 주세요."],
   freeze_risk: ["❄️ 오늘 밤 동파 주의", "물을 오래 안 쓰셨어요. 수도를 조금 틀어 두고 앱에서 '물 틀어둠'을 켜 주세요."],
+  cold_locked: ["🥶 밸브가 잠긴 채 배관이 아주 차가워요", "얼 수 있어요. 앱에서 '밸브 열기'를 누르거나 출동 접수를 골라 주세요."],
+  fixture_leak: ["💧 물을 안 쓰는데 일정한 간격으로 조금씩 물이 들어가요", "변기 물탱크나 수전이 새는 것 같아요. 변기 물이 계속 흐르는지 확인해 주세요."],
+  heat_leak: ["💧 보일러에 물이 계속 들어가요 (난방배관 누수 의심)", "보충수는 필요할 때만 잠깐 들어가야 해요. 난방배관·분배기 점검이 필요해요. 접수해 주세요."],
   press_rise: ["[관리자] 잠긴 동안 압력이 올라요", "온도로 설명되지 않는 상승. 바깥 노출 배관 결빙 또는 온수기 가열일 수 있음"],
   temp_unsure: ["[관리자] 온도 변화로 점검 판정 보류", "잠금 점검 중 배관 온도가 크게 변해 다시 점검함. 반복되면 온도센서 위치·온수 센서 확인"],
 };
@@ -340,7 +344,7 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "holdSec", "holdDrop", "useDrop", "nightFrom", "nightTo", "autoProtect", "bigLpm", "ackWaitDay", "ackWaitNight",
      "openThrOpen", "openThrClosed", "pGain", "pOff", "pmax", "mbId", "mbReg", "mbFmt", "mbScale", "mbUnit",
      // LK-2.1
-     "kMax", "kMinWin", "tUnstable", "unsureMax", "coldC", "coldSec", "trickleStopFrac", "trickleStopSec", "riseFreeze",
+     "kMax", "kMinWin", "tUnstable", "unsureMax", "coldC", "coldSec", "flowPos", "heatSec", "heatTests", "heatDayHits", "splitMaxLpm", "coldLockedSec", "trickleLearnSec", "fixMaxL", "fixMinSec", "fixMaxSec", "fixMaxGap", "fixN", "fixJit", "trickleStopFrac", "trickleStopSec", "riseFreeze",
      "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH",
      // LK-2.2 전동볼밸브·J② 시험 일정
      "valveTimeoutMs", "valveRunMs", "valveSettleMs", "valveMa", "vFb", "vSwap", "vinMin", "vinDiv", "openCheckSec",

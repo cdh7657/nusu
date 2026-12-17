@@ -24,6 +24,12 @@ struct Cfg3 {
   double leakQ = 0, leakAt = -1;
   double closeCmdAt = -1;   // 고객 "잠그기" 누르는 시각(초)
   bool autoProtect = false;
+  bool away = false;          // 집 비움 켬(처음부터)
+  double trickleSet = 0, trickleQ = 0;   // 물 틀어둠: 고객 설정값, 실제 흐름(L/분)
+  double tc0 = NAN, tcRate = 0, tcMin = -5;   // 배관 온도(℃): 처음 값, 시간당 변화
+  uint8_t flowPos = 0;        // 0 유량센서 밸브 뒤, 1 밸브·보일러 분기 앞
+  std::vector<Use> boiler;    // 보일러 보충수(밸브 앞 분기라 밸브와 상관없이 흐름)
+  double heatQ = 0, heatAt = -1;   // 난방배관 누수 → 보충수가 계속
 };
 
 struct Res {
@@ -32,13 +38,14 @@ struct Res {
   double physClosedSec = 0;      // 실제 밸브가 다 잠겨 있던 시간 합
   double maxPhysClosedRun = 0;   // 가장 길게 잠겨 있던 한 번(초)
   double lostL = 0, trueL = 0, measL = 0;
+  int flowEps = 0, testRecs = 0;
   int secSamples = 0, secBatches = 0, secDuringUse = 0, secMaxBatch = 0;
   uint8_t endSt = 0; bool endPhysOpen = true; bool endTarget = true;
   double reopenAfterTap = -1;    // 시험 중 수전을 연 뒤 실제 밸브가 다 열리기까지(초)
 };
 
 Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, double tapDuringTestAt = -1) {
-  Core core; core.c.autoProtect = K.autoProtect; SigDetector sd; FlowPulse fp; fp.ppl = 660; SecLog sl;
+  Core core; core.c.autoProtect = K.autoProtect; core.c.flowPos = K.flowPos; SigDetector sd; FlowPulse fp; fp.ppl = 660; SecLog sl;
   std::mt19937 rng(7); std::normal_distribution<double> nz(0, 0.003);
   Res r; for (int i = 0; i < AL_COUNT; i++) r.first[i] = -1;
   const uint32_t T0 = 1767000000;
@@ -52,7 +59,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
   double accP = 0; int accN = 0;
   bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
   bool testTapArmed = tapDuringTestAt >= 0; double tapStart = -1;
-  bool closePressed = false;
+  bool closePressed = false; bool feOn = false; double feLast = 0;
   for (long ms = 0; ms < (long)(hours * 3600000); ms++) {
     double ts = ms / 1000.0;
     // --- 밸브 출력 → 구동기 ---
@@ -70,6 +77,9 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     }
     if (tapStart >= 0 && ts >= tapStart && ts < tapStart + 60) tap += 6.0 * std::min(1.0, (ts - tapStart) / 0.3);
     double leak = (K.leakAt >= 0 && ts >= K.leakAt) ? K.leakQ : 0;
+    tap += K.trickleQ;
+    double boil = (K.heatAt >= 0 && ts >= K.heatAt) ? K.heatQ : 0;
+    for (auto& u : K.boiler) if (ts >= u.tStart && ts < u.tStart + u.dur) boil += u.q;
     // --- 배관 ---
     double qThrough;
     if (!physClosed) {
@@ -85,7 +95,8 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     prevTap = tap;
     if (physClosed) { r.physClosedSec += 0.001; closedRun += 0.001; if (closedRun > r.maxPhysClosedRun) r.maxPhysClosedRun = closedRun; } else closedRun = 0;
     // --- YF-B1 펄스 (센서는 밸브 뒤, 압력 티 앞) ---
-    if (K.sensor && qThrough >= YF_START) { pulseAcc += qThrough * YF_PPL / 60000.0; while (pulseAcc >= 1) { pulses++; pulseAcc -= 1; } }
+    double qSeen = qThrough + (K.flowPos == 1 ? boil : 0);   // 위치 1이면 보충수도 센서를 지남
+    if (K.sensor && qSeen >= YF_START) { pulseAcc += qSeen * YF_PPL / 60000.0; while (pulseAcc >= 1) { pulses++; pulseAcc -= 1; } }
     // --- 압력 4개 평균 1kHz 흉내 → 파형 ---
     double pm = p + nz(rng);
     sd.openThr = sd.closeThr = valveIsOpen ? core.c.openThrOpen : core.c.openThrClosed;
@@ -110,10 +121,12 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
       qNow = (tapOn || (lastSigMs && ms - lastSigMs < 60000)) ? 1.0f : 0.0f;
     }
     Inputs in; in.t = t; in.hour = (uint8_t)(((long)ts / 3600) % 24); in.q = qNow; in.p = pNow;
-    in.away = false; in.trickle = false; in.trickleLpm = 0; in.cmdOpen = false; in.cmdTest = false; in.ack = false;
+    in.away = K.away; in.trickle = K.trickleSet > 0; in.trickleLpm = (float)K.trickleSet;
+    if (!std::isnan(K.tc0)) in.tc = (float)std::max(K.tcMin, K.tc0 + K.tcRate * ts / 3600.0); in.cmdOpen = false; in.cmdTest = false; in.ack = false;
     in.cmdClose = false;
     if (K.closeCmdAt >= 0 && ts >= K.closeCmdAt && !closePressed) { in.cmdClose = true; closePressed = true; }
     uint8_t st0 = core.st;
+    core.c.flowReal = fp.seen;
     Out o = core.step(in, sd.out, ns); sd.nout = 0;
     if (core.st == ST_HOLD && st0 != ST_HOLD) {
       r.tests++;
@@ -124,6 +137,7 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     if (o.act == ACT_OPEN && !valveIsOpen) { valveIsOpen = true; vMoving = true; vStart = ms; vChk = false; }
     core.valveOpen = valveIsOpen;
     // 잠근 뒤 흐름이 5초 이어지면 덜 잠긴 것 (valveCheckClosed)
+    if (K.flowPos == 1) vChk = false;
     if (vChk && !vMoving && !valveIsOpen && (int32_t)(ms - vChkFrom) >= 0) {
       if (qNow >= core.c.qMin) { if (++vChkN >= 5) { vChk = false; r.alerts[AL_VALVE_FAULT]++; valveIsOpen = true; vMoving = true; vStart = ms; core.valveOpen = true; core.st = ST_OPEN; core.stSince = t; } }
       else if ((long)ms - (long)vChkFrom > 30000) vChk = false; else vChkN = 0;
@@ -131,13 +145,17 @@ Res run(const char* name, const Cfg3& K, std::vector<Use> uses, double hours, do
     for (int i = 0; i < o.na; i++) { r.alerts[o.alerts[i]]++; if (r.first[o.alerts[i]] < 0) r.first[o.alerts[i]] = ts; }
     // 1초 기록 (ino 와 같은 순서)
     bool idle = qNow < core.c.qZero;
-    if (sl.needFlush(t, idle, valveIsOpen)) { r.secBatches++; if (sl.n > r.secMaxBatch) r.secMaxBatch = sl.n; sl.clear(); }
-    if (idle) {
+    bool logNow = idle || !valveIsOpen || vMoving || (vDoneMs && (uint32_t)ms - vDoneMs < 60000);
+    if (sl.needFlush(t, logNow, valveIsOpen)) { r.secBatches++; if (sl.n > r.secMaxBatch) r.secMaxBatch = sl.n; sl.clear(); }
+    if (logNow) {
       bool using_ = false; for (auto& u : uses) if (ts >= u.tStart && ts < u.tStart + u.dur) using_ = true;
       if (using_) r.secDuringUse++;
-      sl.add(t, pNow, valveIsOpen, core.st); r.secSamples++;
+      int n0 = sl.n; sl.add(t, pNow, qNow, valveIsOpen, core.st); r.secSamples += sl.n - n0;
       if (sl.full()) { r.secBatches++; if (sl.n > r.secMaxBatch) r.secMaxBatch = sl.n; sl.clear(); }
     }
+    sl.ring(t, pNow, qNow);
+    if (qNow >= core.c.qMin && fp.seen) { if (!feOn) { feOn = true; r.flowEps++; } feLast = ts; } else if (feOn && ts - feLast >= 10) feOn = false;
+    if (st0 == ST_HOLD && core.st != ST_HOLD) r.testRecs++;
   }
   r.measL = fp.liters(); r.endSt = core.st; r.endPhysOpen = pos >= 1.0; r.endTarget = valveIsOpen;
   static const char* SN[] = {"열림", "시험", "집비움잠금", "누수잠금", "고객엶"};
@@ -205,7 +223,44 @@ int main() {
   printf("\n   (1초에 펄스 1개 = %.3f L/분. 펄스를 정수로 세므로 분당 1L에서 1초 값은 ±9%% 흔들림)\n", 60.0 / 660);
 
   printf("\n== 4) 물 안 쓸 때 1초 기록 (센서 꽂음 · 생활 1일) ==\n");
-  printf("   기록한 1초 값 %d개 / 묶음 %d개 (최대 %d초) / 물 쓰는 중에 들어간 값 %d개\n", b.secSamples, b.secBatches, b.secMaxBatch, b.secDuringUse);
+  printf("   기록한 1초 값 %d개 / 묶음 %d개 (최대 %d초) / 물 쓰는 중에 들어간 값 %d개(잠금 시험 앞뒤로 일부러 남김)\n", b.secSamples, b.secBatches, b.secMaxBatch, b.secDuringUse);
   printf("   센서 안 꽂음: 1초 값 %d개 / 묶음 %d개 / 물 쓰는 중에 들어간 값 %d개 (압력 파형 방식은 사용 뒤 1분까지 '쓰는 중'으로 봄)\n", a.secSamples, a.secBatches, a.secDuringUse);
-  printf("   하루 올리는 양(계산): 약 %d회 × 60개 × 약 5바이트 ≈ %.0fKB\n", b.secBatches, b.secSamples * 5.5 / 1024);
+  printf("   하루 올리는 양(계산): 1초 기록 약 %d회 ≈ %.0fKB + 시험 기록 %d건 + 흐름 기록 %d건(건당 약 100바이트)\n",
+         b.secBatches, b.secSamples * 5.5 / 1024, b.testRecs, b.flowEps);
+
+  printf("\n== 5) 12/17 집 비움 중 누수는 잠금 유지 · 센서 꽂음 ==\n");
+  k = Cfg3(); k.away = true; run("집 비움 · 누수 없음 (1일)", k, {}, 24);
+  k.leakQ = 1.0; k.leakAt = 4 * 3600; run("집 비움 · 4시부터 누수 분당 1L", k, {}, 24);
+  k.leakQ = 0.3; run("집 비움 · 4시부터 누수 분당 0.3L", k, {}, 24);
+  k.leakQ = 1.0; k.away = false; run("평소(집에 있음) · 4시부터 누수 분당 1L (비교)", k, {}, 24);
+
+  printf("\n== 6) 겨울: 잠긴 채 배관이 차가워짐 (집 비움, 10℃에서 시간당 0.5℃씩 내려감) ==\n");
+  k = Cfg3(); k.away = true; k.tc0 = 10; k.tcRate = -0.5; run("집 비움 잠금 · 배관 식음 (24시간)", k, {}, 24);
+  k.leakQ = 1.0; k.leakAt = 2 * 3600; run("집 비움 · 누수 잠금 뒤 배관 식음", k, {}, 24);
+
+  printf("\n== 7) 물 틀어둠 (YF-B1이 분당 %.1fL 밑은 못 봄) · 생활 1일 ==\n", YF_START);
+  k = Cfg3(); k.trickleSet = 1.0; k.trickleQ = 1.0; run("틀어둠 설정 1.0 · 실제 1.0", k, d1, 24);
+  k.trickleSet = 0.6; run("틀어둠 설정 0.6 · 실제 1.0 (설정이 틀림)", k, d1, 24);
+  k.leakQ = 0.5; k.leakAt = 14 * 3600; run("틀어둠 1.0 · 14시부터 누수 분당 0.5L 더해짐", k, d1, 24);
+  k = Cfg3(); k.trickleSet = 0.5; k.trickleQ = 0.5; run("틀어둠 0.5 (센서가 못 보는 양)", k, d1, 24);
+
+  printf("\n== 8) 보일러 보충수 · 유량센서 위치별 (보일러 급수는 밸브 앞 분기) ==\n");
+  std::vector<Use> mk = {{6.5 * 3600, 60, 1.5, 500}, {18 * 3600, 90, 1.5, 500}};   // 정상 보충: 하루 두 번 1~1.5분
+  for (int pos = 0; pos <= 1; pos++) {
+    printf("-- 유량센서 위치 %d (%s)\n", pos, pos ? "밸브·보일러 분기 앞" : "밸브 뒤");
+    k = Cfg3(); k.flowPos = pos; k.boiler = mk; run("정상 보충만 · 생활 1일", k, d1, 24);
+    k.heatQ = 1.0; k.heatAt = 10 * 3600; run("10시부터 난방배관 누수(보충수 분당 1L)", k, d1, 24);
+    k.heatQ = 0; k.heatAt = -1; k.boiler = mk;
+    for (int i = 0; i < 28; i++) k.boiler.push_back({10 * 3600 + i * 1800.0, 120, 2.0, 500});   // 자동 보충이 30분마다 2분씩
+    run("10시부터 난방배관 누수(30분마다 2분 보충)", k, d1, 24);
+    k.boiler = mk; k.leakQ = 1.0; k.leakAt = 10 * 3600; run("10시부터 집 쪽 누수 분당 1L", k, d1, 24);
+    k = Cfg3(); k.flowPos = pos; k.boiler = mk; k.away = true; k.heatQ = 1.0; k.heatAt = 2 * 3600; run("집 비움 · 2시부터 난방배관 누수 1L", k, {}, 24);
+  }
+
+  printf("\n== 9) 변기·수전 의심(일정 간격 소량 흐름) · 센서 꽂음 ==\n");
+  k = Cfg3(); run("정상 생활 3일 (헛알림 확인)", k, day(3), 72);
+  { auto u = day(1); for (int i = 0; i < 18; i++) u.push_back({0.5 * 3600 + i * 1200.0, 8, 6, 300});
+    run("밤 0시반~6시 20분마다 8초 소량 보충(약 0.8L)", k, u, 24); }
+  { auto u = day(1); for (int i = 0; i < 8; i++) u.push_back({1 * 3600 + i * 2400.0 + (i % 2) * 900.0, 8, 6, 300});
+    run("소량 보충 간격이 들쭉날쭉(25~55분)", k, u, 24); }
 }

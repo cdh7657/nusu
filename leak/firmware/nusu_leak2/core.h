@@ -15,6 +15,12 @@
 // 5) 밸브 원칙(2026-11-29 정정, 2026-12-16 다시 정정): 열린 상태의 이상 신호는 알림만. 고객이 잠그기를 누르거나 자동 잠금을 켰을 때만 잠근다.
 //    잠그고 시험하다 누수로 판정되면 다시 열고 알린다(12/16: 누수 대응의 모든 선택은 고객). 고객이 앱에서 잠그기를 누르면
 //    그때 잠금 유지(ST_LEAK_HELD). 11/29의 "시험 중 누수면 잠금 유지"는 서버 cfg autoProtect=1로만 켬
+//    12/17: 단 집 비움 중 누수(시험 누수·잠긴 동안 하강)는 잠금 유지. 사람이 없어 계속 새기 때문(대표 결정)
+// 6) 겨울(12/17): 잠긴 채 배관이 3℃ 밑이면 "잠긴 채 동파 위험" 알림(자동으로 열지 않음, 열기·출동은 고객).
+//    물 틀어둠은 켠 뒤 2분 흐름을 배워 그보다 늘어난 흐름만 본다. 보일러 급수는 밸브 앞에서 분기(설치 전제)
+// 7) 보일러 보충수(12/17): 보충수는 필요할 때만 잠깐 들어간다. 유량센서가 밸브·보일러 분기 앞(flowPos 1)이면
+//    잠긴 동안 보이는 흐름 = 보충수 → 오래 이어지거나 3분 시험 내내 흐르면 난방배관 누수 의심(heat_leak).
+//    유량센서가 밸브 뒤(flowPos 0)면 보충수는 안 보여 이 판정은 못 한다
 // 모든 기준값은 Cfg 로 바꿀 수 있고, 서버 /leak/{코드}/cfg 로 내려받는다. 기준값은 시험 전 초기값이다.
 #pragma once
 #include <math.h>
@@ -89,11 +95,22 @@ enum State { ST_OPEN = 0, ST_HOLD = 1, ST_CLOSED_OK = 2, ST_LEAK_HELD = 3, ST_OV
 enum Alert {
   AL_NONE = 0, AL_BURST, AL_UNEXPLAINED, AL_RESIDUAL, AL_CONTINUOUS, AL_AWAY_USE,
   AL_HOLD_LEAK, AL_CLOSED_DROP, AL_VALVE_FAULT, AL_NIGHT_FLOW, AL_SENSOR, AL_PROTECT,
-  AL_COLD, AL_TRICKLE_STOP, AL_PRESS_RISE, AL_TEMP_UNSURE, AL_COUNT
+  AL_COLD, AL_TRICKLE_STOP, AL_PRESS_RISE, AL_TEMP_UNSURE, AL_HEAT_LEAK, AL_COLD_LOCKED, AL_FIXTURE, AL_COUNT
 };
 static const char* ALERT_NAME[AL_COUNT] = {"", "burst", "unexplained", "residual", "continuous", "away_use",
                                            "hold_leak", "closed_drop", "valve_fault", "night_flow", "sensor", "protect",
-                                           "cold", "trickle_stop", "press_rise", "temp_unsure"};
+                                           "cold", "trickle_stop", "press_rise", "temp_unsure", "heat_leak", "cold_locked", "fixture_leak"};
+// 12/17 누수 의심 위치(1차 규칙). 알림마다 붙여 보내고, 출동 뒤 실제 위치와 짝지어 쌓는다
+//   잠금 뒤 압력 하락 = 집 안 급수배관(밸브 뒤, 하락 속도로 크기) · 일정 간격 소량 흐름·잠근 뒤 남는 흐름 = 변기·수전
+//   밸브가 잠겼는데 흐름 계속(유량센서가 밸브 앞일 때) = 난방배관(알림만)
+enum Loc { LOC_NONE = 0, LOC_HOUSE_PIPE = 1, LOC_FIXTURE = 2, LOC_HEATING = 3 };
+static const char* LOC_NAME[4] = {"", "house_pipe", "fixture", "heating"};
+static inline uint8_t alertLoc(uint8_t a) {
+  if (a == AL_HOLD_LEAK || a == AL_CLOSED_DROP) return LOC_HOUSE_PIPE;
+  if (a == AL_FIXTURE || a == AL_RESIDUAL) return LOC_FIXTURE;
+  if (a == AL_HEAT_LEAK) return LOC_HEATING;
+  return LOC_NONE;
+}
 enum Action { ACT_NONE = 0, ACT_OPEN = 1, ACT_CLOSE = 2 };
 
 struct Cfg {
@@ -135,6 +152,17 @@ struct Cfg {
   float coldC = 3.0f; uint32_t coldSec = 600;        // 배관(냉수) 온도가 이 밑으로 10분 → 저온 알림
   float trickleStopFrac = 0.3f; uint32_t trickleStopSec = 300; // 틀어 둔 물이 설정의 30% 밑으로 5분 → 멈춤 알림
   float riseFreeze = 0.30f;   // 잠긴 동안 30분 사이 온도로 설명 안 되는 압력 상승(bar)
+  uint32_t coldLockedSec = 300; // 밸브가 잠긴 채 배관이 coldC 밑으로 5분 → "잠긴 채 동파 위험" 알림(밸브는 안 엶, 열기·출동은 고객이)
+  uint32_t trickleLearnSec = 120; // 물 틀어둠을 켠 뒤 이 시간 흐름 평균을 "틀어 둔 양"으로 배움(설정값과 실제가 다를 수 있어서)
+  // 12/17 보일러 보충수(난방배관 누수). 보일러 급수는 밸브 앞에서 분기(설치 전제)
+  uint8_t flowPos = 0;        // 유량센서 위치: 0 밸브 뒤(보일러 보충수 안 보임) · 1 밸브·보일러 분기 앞(밸브가 잠겨도 보충수가 보임)
+  uint32_t heatSec = 600;     // (flowPos 1) 밸브가 잠긴 채 흐름이 이만큼 이어지면 난방배관 누수 의심. 정상 보충은 필요할 때 잠깐만
+  uint8_t heatTests = 2;      // (flowPos 1) 3분 시험 내내 흐름이 있는 시험이 연달아 이만큼이면 난방배관 누수 의심
+  uint8_t heatDayHits = 3;    // (flowPos 1) 밸브가 잠긴 동안 보충수가 들어온 횟수가 24시간에 이만큼이면 의심(보일러 자동 보충은 짧게 끊어 들어감)
+  // 변기·수전 의심: 소량 흐름(fixMaxL 이하, fixMinSec~fixMaxSec)이 다른 사용 없이 fixN번 연달아, 간격이 고르게(±fixJit) 나오면
+  float fixMaxL = 1.0f; uint32_t fixMinSec = 3, fixMaxSec = 60, fixMaxGap = 3 * 3600; uint8_t fixN = 3; float fixJit = 0.35f;
+  bool flowReal = true;       // 유량을 실제로 재는지(펄스·RS485). 압력 파형 방식이면 false → 유량 모양으로 판단하는 규칙(변기·보충수)은 끔
+  float splitMaxLpm = 3.0f;   // (flowPos 1) 수전 신호 없이 이 밑의 일정한 흐름이 testQuietSec 이어지면 시험을 함(어느 쪽 흐름인지 가름)
   uint32_t openCheckSec = 10; // 수전 파형으로 연 뒤 압력 회복 확인 시점(초). 전동볼밸브 3~5초 + 여유
 };
 
@@ -151,7 +179,7 @@ struct Inputs {
   bool cmdClose;   // 고객앱 "아니요, 안 써요" → 바로 잠그고 압력시험
 };
 
-struct Out { uint8_t act; uint8_t alerts[6]; int na; float info; };
+struct Out { uint8_t act; uint8_t alerts[6]; int na; float info; float rate; };   // rate: 잠금 뒤 압력 하락 속도(bar/분), 집 안 급수배관 누수 크기 판단용
 
 struct Core {
   Cfg c;
@@ -191,7 +219,13 @@ struct Core {
   float tc10[10], th10[10];                      // 10분 온도 기록(pRef10과 같은 칸)
   float r30[30], r30c[30], r30h[30]; int i30 = 0, n30 = 0; // 잠긴 동안 30분(1분 간격) 보정 압력·온도
   // 동파 위험
-  uint32_t coldSince = 0, trOk = 0, trLow = 0;
+  uint32_t coldSince = 0, coldLkSince = 0, trOk = 0, trLow = 0;
+  bool trPrev = false; uint32_t trOn = 0; float trSum = 0; int trN = 0; float trBase = -1;   // 물 틀어둠: 실제 틀어 둔 양 배우기
+  uint32_t heatSince = 0, heatOn = 0; uint8_t heatHits = 0; float heatSum = 0;            // 보일러 보충수
+  uint8_t lastRes = 0; uint32_t lastResT = 0;   // 마지막 시험 결과(1 통과, 2 누수, 3 판정 보류)와 그 시각. 취소는 안 남김
+  float heatBase = 0; uint32_t lastSplit = 0, lastBoilerSeen = 0;
+  float epVol = 0; uint32_t fixT[4] = {0}; bool fixSmall[4] = {false}; uint8_t fixI = 0;   // 최근 흐름 4번: 시작 시각, 소량 여부                                    // 난방 누수로 판정된 일정한 보충수(L/분). 열린 동안 흐름에서 뺌
+  uint32_t epOn = 0, epOff = 60, heatDay0 = 0; bool epCounted = false; uint8_t heatEps = 0;  // 잠긴 동안 보충 횟수
   float lastPc = 0;                              // 보정한 압력(상태 보고용)
 
   bool kReady() const { return kn >= c.kMinWin; }
@@ -229,7 +263,7 @@ struct Core {
   void go(uint8_t s, uint32_t t) { st = s; stSince = t; }
   float curTc = NAN, curTh = NAN;
   void doClose(Out& o, uint32_t t, float p) {
-    o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh; dropSince = 0;
+    o.act = ACT_CLOSE; valveOpen = false; p0 = p; tcRef = curTc; thRef = curTh; dropSince = 0; heatOn = 0; heatSum = 0;
     for (int i = 0; i < 10; i++) { pRef10[i] = p; tc10[i] = curTc; th10[i] = curTh; }
     n30 = 0; i30 = 0; winT = 0;
   }
@@ -238,18 +272,39 @@ struct Core {
     if (valveOpen || p <= 0 || st != ST_HOLD) return;
     p0 = p; for (int i = 0; i < 10; i++) pRef10[i] = p;
   }
+  // 흐름 한 번이 끝날 때: 소량·짧은 흐름이 다른 사용 없이 고른 간격으로 fixN번 → 변기·수전 의심(알림만)
+  void fixEpisode(Out& o, uint32_t t, uint32_t dur) {
+    bool small = epVol <= c.fixMaxL && dur >= c.fixMinSec && dur <= c.fixMaxSec;
+    fixT[fixI] = flowStart; fixSmall[fixI] = small; fixI = (fixI + 1) % 4;
+    if (!small || !c.flowReal || c.fixN < 3 || c.fixN > 4) return;
+    uint32_t ts[4]; for (int k = 0; k < c.fixN; k++) { int i = (fixI + 4 - c.fixN + k) % 4; if (!fixSmall[i] || !fixT[i]) return; ts[k] = fixT[i]; }
+    float sum = 0, mn = 1e9, mx = 0;
+    for (int k = 1; k < c.fixN; k++) { float g = (float)(ts[k] - ts[k - 1]); if (g > c.fixMaxGap || g < 60) return; sum += g; mn = fminf(mn, g); mx = fmaxf(mx, g); }
+    float avg = sum / (c.fixN - 1);
+    if (mx - avg <= avg * c.fixJit && avg - mn <= avg * c.fixJit) { o.info = avg / 60.0f; fire(o, AL_FIXTURE, t, 24 * 3600); }   // info: 평균 간격(분)
+  }
+  // 시험 끝: 3분 내내(80% 이상) 보충수가 보였으면 한 번 셈. 연달아 heatTests번이면 난방배관 누수 의심
+  void heatEnd(Out& o, uint32_t t) {
+    if (c.flowPos != 1) return;
+    uint32_t dur = t - stSince;
+    if (dur && heatOn * 10 >= dur * 8) {
+      if (++heatHits >= c.heatTests) { o.info = heatSum / heatOn; heatBase = o.info; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }
+    } else { heatHits = 0; if (heatOn * 10 < dur * 2) heatBase = 0; }   // 시험 동안 거의 안 흐름 = 보충수 멎음
+    heatOn = 0; heatSum = 0;
+  }
   void doOpen(Out& o, uint32_t t, bool bySig) { o.act = ACT_OPEN; valveOpen = true; openedAt = t; openedBySig = bySig; }
 
   // 1초마다 호출. sigs: 지난 1초 동안 SigDetector 가 찾은 파형
   Out step(const Inputs& in, const Sig* sigs, int ns) {
-    Out o = {ACT_NONE, {0}, 0, 0};
+    Out o = {ACT_NONE, {0}, 0, 0, 0};
     uint32_t t = in.t;
     curTc = in.tc; curTh = in.th;
     float pc = comp(in); lastPc = pc;
     float pc2ago = pHist[pHi];                 // 2~3초 전 압력
     pHist[pHi] = pc; pHi = (pHi + 1) % 3;
     if (!schedBase) schedBase = t;
-    if (in.q >= 0 && in.q < c.qZero) { if (!zeroSince) zeroSince = t; lastZero = t; } else zeroSince = 0;
+    float qz = in.q - (c.flowPos == 1 ? heatBase : 0.0f);   // 난방 누수로 확인된 보충수는 "유량 0" 판단에서 뺌
+    if (in.q >= 0 && qz < c.qZero) { if (!zeroSince) zeroSince = t; lastZero = t; } else zeroSince = 0;
     if (!lastZero) lastZero = t;
     bool openSig = false, stepSig = false;
     for (int i = 0; i < ns; i++) {
@@ -263,7 +318,17 @@ struct Core {
     if ((badQ && t - badQ > 300) || (badP && t - badP > 300)) fire(o, AL_SENSOR, t, 24 * 3600);
 
     float q = in.q < 0 ? 0 : in.q;
-    float qEff = in.trickle ? fmaxf(0, q - in.trickleLpm) : q;
+    // 물 틀어둠: 켠 뒤 2분 흐름 평균을 틀어 둔 양으로 씀(배우기 전에는 고객 설정값). 그보다 늘어난 흐름만 사용·누수로 봄
+    if (in.trickle && !trPrev) { trOn = t; trSum = 0; trN = 0; trBase = -1; }
+    trPrev = in.trickle;
+    if (in.trickle && trBase < 0 && in.q >= 0) {
+      if (lastSig && t - lastSig < 30) { trOn = t; trSum = 0; trN = 0; }   // 배우는 중 수전을 쓰면 처음부터 다시
+      trSum += q; trN++;
+      if (t - trOn >= c.trickleLearnSec && trN) trBase = trSum / trN;
+    }
+    float trQ = (in.trickle && trBase >= 0) ? fmaxf(trBase, in.trickleLpm * 0.5f) : in.trickleLpm;
+    float qEff = in.trickle ? fmaxf(0, q - trQ) : q;
+    if (c.flowPos == 1 && heatBase > 0) qEff = fmaxf(0, qEff - heatBase);   // 난방 누수로 확인된 보충수는 집 쪽 흐름에서 뺌
     bool night = c.nightFrom <= c.nightTo ? (in.hour >= c.nightFrom && in.hour < c.nightTo)
                                           : (in.hour >= c.nightFrom || in.hour < c.nightTo);
     // 10분 압력 기록(1분 간격). 잠긴 동안은 온도 보정한 압력으로 기록
@@ -276,11 +341,35 @@ struct Core {
     for (int i = 0; i < 10; i++) { tSwing10 = fmaxf(tSwing10, fabsf(dT(in.tc, tc10[i]))); tSwing10 = fmaxf(tSwing10, fabsf(dT(in.th, th10[i]))); }
 
     // ---- 동파 위험 신호 (알림만, 밸브는 움직이지 않음) ----
-    if (!isnan(in.tc) && in.tc < c.coldC) { if (!coldSince) coldSince = t; if (t - coldSince >= c.coldSec) { o.info = in.tc; fire(o, AL_COLD, t, 12 * 3600); } }
+    if (valveOpen && !isnan(in.tc) && in.tc < c.coldC) { if (!coldSince) coldSince = t; if (t - coldSince >= c.coldSec) { o.info = in.tc; fire(o, AL_COLD, t, 12 * 3600); } }
     else coldSince = 0;
+    // 잠긴 채 배관이 차가워짐(집 비움 잠금·누수 잠금): 알림만. 열기·출동은 고객이 고름(자동으로 열지 않음)
+    if (!valveOpen && st != ST_HOLD && !isnan(in.tc) && in.tc < c.coldC) {
+      if (!coldLkSince) coldLkSince = t;
+      if (t - coldLkSince >= c.coldLockedSec) { o.info = in.tc; fire(o, AL_COLD_LOCKED, t, 3 * 3600); }
+    } else coldLkSince = 0;
+    // 보일러 보충수(flowPos 1): 밸브가 잠겨 있는데 흐름이 오래 이어지면 난방배관 누수 의심. 시험 중은 아래 ST_HOLD에서 셈
+    if (c.flowPos == 1 && c.flowReal && !valveOpen && st != ST_HOLD && in.q >= 0) {
+      if (q >= c.qMin) { if (!heatSince) heatSince = t; if (t - heatSince >= c.heatSec) { o.info = q; if (fire(o, AL_HEAT_LEAK, t, 24 * 3600)) heatBase = q; } }
+      else heatSince = 0;
+    } else heatSince = 0;
+    // 잠긴 동안(시험 포함) 보충이 들어온 횟수: 10초 넘게 흐르면 한 번, 1분 멎으면 끝
+    if (c.flowPos == 1 && c.flowReal && !valveOpen && in.q >= 0) {
+      if (q >= c.qMin) {
+        epOn++; epOff = 0;
+        if (epOn >= 10 && !epCounted) {
+          epCounted = true;
+          if (!heatDay0 || t - heatDay0 >= 24 * 3600) { heatDay0 = t; heatEps = 0; }
+          if (++heatEps >= c.heatDayHits) { o.info = heatEps; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }
+        }
+      } else if (++epOff >= 60) { epOn = 0; epCounted = false; }
+    } else { epOn = 0; epOff = 60; epCounted = false; }
     if (in.trickle && valveOpen && in.trickleLpm > 0 && in.q >= 0) {
-      if (in.q >= in.trickleLpm * 0.5f) { if (!trOk) trOk = t; trLow = 0; }
-      else if (in.q < in.trickleLpm * c.trickleStopFrac && trOk && t - trOk >= 60) {
+      // 센서가 틀어 둔 물을 볼 수 있을 때만(배운 양이 qMin 이상). YF-B1은 분당 1L 안팎 밑을 못 봐서, 못 보는 양이면 이 알림은 끔
+      float trB = trBase >= 0 ? trBase : in.trickleLpm;
+      bool trSeen = trBase >= c.qMin;
+      if (trSeen && in.q >= trB * 0.5f) { if (!trOk) trOk = t; trLow = 0; }
+      else if (trSeen && in.q < trB * c.trickleStopFrac && trOk && t - trOk >= 60) {
         if (!trLow) trLow = t;
         if (t - trLow >= c.trickleStopSec && fire(o, AL_TRICKLE_STOP, t, 3 * 3600)) { trOk = 0; trLow = 0; }
       }
@@ -313,8 +402,11 @@ struct Core {
         if (qEff < c.qMin && t - lastSig > 30) pSupply = isnan(pSupply) ? in.p : pSupply + (in.p - pSupply) * 0.01f;
         bool now = qEff >= c.qMin;
         if (now && !flowing) { flowStart = t; startHadSig = (t - lastOpenSig <= 3) || (lastSig && t - lastSig <= 3); residSince = 0; }
-        if (now) lastFlow = t;
+        if (now && !flowing) epVol = 0;
+        if (now) { lastFlow = t; epVol += qEff / 60.0f; }
+        bool wasFlowing = flowing;
         flowing = now || (t - lastFlow < 10);  // 10초 이내 끊김은 이어진 것으로
+        if (wasFlowing && !flowing && !(lastBoilerSeen >= flowStart)) fixEpisode(o, t, lastFlow - flowStart + 1);   // 흐름 한 번 끝(보일러 보충으로 확인된 건 뺌)
         if (openSig && flowing) startHadSig = true;  // 사용 중 다른 수전 열림
         if (!flowing) { askT = 0; acked = false; }
         if (in.ack) acked = true;
@@ -371,11 +463,20 @@ struct Core {
         uint32_t base = lastTestDone ? lastTestDone : schedBase;
         bool due = t - base >= c.testEverySec;
         bool manual = in.cmdTest && zeroSince && t - zeroSince >= 30 && !flowing;   // 고객 "지금 점검": 30초만 조용하면
-        if (st == ST_OPEN && !in.trickle && in.p > 0 && !in.away && ((quiet && due) || manual)) {
+        // flowPos 1: 수전 신호 없는 작은 흐름이 일정하게 이어지면(보충수가 계속 들어가거나 집 쪽 미세누수) 그대로 시험해서 가름.
+        //   잠근 뒤에도 흐름이 보이면 보일러 쪽, 흐름은 멎고 압력이 빠지면 집 쪽 누수
+        bool splitQuiet = c.flowPos == 1 && c.flowReal && flowing && qEff < c.splitMaxLpm && t - lastSig >= c.testQuietSec && t - flowStart >= c.testQuietSec;
+        //   수전 신호 없이 시작된 흐름이 20초 넘게 이어져도 바로 시험(보일러 자동 보충은 짧게 끊어 들어가서, 정해진 시험만으로는 못 잡음). 10분에 한 번까지
+        bool splitStart = c.flowPos == 1 && c.flowReal && flowing && !startHadSig && t - flowStart >= 20 && qEff < c.splitMaxLpm &&
+                          t - lastSig >= 60 && (!lastSplit || t - lastSplit >= 600);
+        if (splitStart && st == ST_OPEN && !in.trickle && in.p > 0 && !in.away) lastSplit = t;
+        if (st == ST_OPEN && !in.trickle && in.p > 0 && !in.away && ((((quiet || splitQuiet) && due) || manual) || splitStart)) {
           doClose(o, t, in.p); awayLock = false; go(ST_HOLD, t); break;
         }
         // 집 비움 잠금: 집 비움 중 조용하면 잠그고 시험 → 통과하면 잠근 채 유지
-        if (st == ST_OPEN && in.away && !in.trickle && in.p > 0 && !flowing && zeroSince && t - zeroSince >= c.idleCloseAwaySec) {
+        bool awayQuiet = (!flowing && zeroSince && t - zeroSince >= c.idleCloseAwaySec) ||
+                         (c.flowPos == 1 && flowing && qEff < c.splitMaxLpm && t - lastSig >= c.idleCloseAwaySec && t - flowStart >= c.idleCloseAwaySec);
+        if (st == ST_OPEN && in.away && !in.trickle && in.p > 0 && awayQuiet) {
           doClose(o, t, in.p); awayLock = true; go(ST_HOLD, t); break;
         }
         // 계속 흘러서 시험을 못 함 → "지속 흐름" (물 틀어 둠 = 동파 주의 상태면 뺌)
@@ -385,6 +486,7 @@ struct Core {
         break;
       }
       case ST_HOLD: {
+        if (c.flowPos == 1 && in.q >= 0 && q >= c.qMin) { heatOn++; heatSum += q; if (heatOn >= 10) lastBoilerSeen = t; }
         if (openSig || stepSig || pc2ago - pc >= c.fastDrop) {               // 수전 사용(압력 급락) → 시험 취소, 바로 열기
           doOpen(o, t, true); go(ST_OPEN, t); awayLock = false; break;       //   (취소는 시험으로 치지 않음 → 다시 조용해지면 시험)
         }
@@ -398,16 +500,21 @@ struct Core {
           float sw = fmaxf(fabsf(dT(in.tc, tcRef)), fabsf(dT(in.th, thRef)));
           if (!kReady() && sw > c.tUnstable && unsure + 1 < c.unsureMax) {
             // 온도가 크게 변하는 중이라 누수인지 식어서 빠진 건지 모름 → 열고 나중에 다시 시험
-            unsure++; fire(o, AL_TEMP_UNSURE, t, 24 * 3600);
+            unsure++; fire(o, AL_TEMP_UNSURE, t, 24 * 3600); lastRes = 3; lastResT = t;
             doOpen(o, t, false); go(ST_OPEN, t); lastSig = t; lastTestDone = t; awayLock = false; break;
           }
           unsure = 0;
-          fire(o, AL_HOLD_LEAK, t, 24 * 3600);
-          lastTestDone = t; awayLock = false;
-          if (c.autoProtect) go(ST_LEAK_HELD, t); else { doOpen(o, t, false); go(ST_OPEN, t); }
+          o.rate = (t > stSince) ? (p0 - pc) / (float)(t - stSince) * 60.0f : 0;   // bar/분
+          fire(o, AL_HOLD_LEAK, t, 24 * 3600); lastRes = 2; lastResT = t;
+          heatEnd(o, t);
+          lastTestDone = t;
+          // 12/17: 집 비움 중 누수면 잠금 유지(대표 결정). 평소는 다시 열고 고객이 잠그기를 고름(autoProtect=1이면 평소에도 유지)
+          if (c.autoProtect || (awayLock && in.away)) { awayLock = false; go(ST_LEAK_HELD, t); }
+          else { awayLock = false; doOpen(o, t, false); go(ST_OPEN, t); }
           break;
         }
         if (t - stSince >= c.holdSec) {                                      // 통과
+          heatEnd(o, t); lastRes = 1; lastResT = t;
           lastTestPass = t; lastTestDone = t; unsure = 0;
           if (awayLock && in.away) go(ST_CLOSED_OK, t);                      // 집 비움: 잠근 채 유지
           else { awayLock = false; doOpen(o, t, false); go(ST_OPEN, t); }    // 평소: 바로 다시 엶
@@ -422,7 +529,7 @@ struct Core {
           o.info = pMax10 - pc;
           bool thermal = !kReady() && tSwing10 > c.tUnstable;                    // 못 배웠는데 온도가 크게 변함
           if (in.away && thermal) { fire(o, AL_TEMP_UNSURE, t, 24 * 3600); }
-          else if (in.away) { fire(o, AL_CLOSED_DROP, t, 3600); if (c.autoProtect) { go(ST_LEAK_HELD, t); break; } }
+          else if (in.away) { o.rate = (pMax10 - pc) / 10.0f; fire(o, AL_CLOSED_DROP, t, 3600); go(ST_LEAK_HELD, t); break; }   // rate: 10분 사이 하강(bar/분, 대략)   // 12/17: 집 비움 중 누수면 잠금 유지(열기는 고객 앱에서)
           doOpen(o, t, true); go(ST_OPEN, t);   // 평소: 천천히 연 수전일 수 있으니 열고, 열린 뒤 판정(설명 안 되는 흐름)으로 확인
           startHadSig = false; flowStart = t; flowing = true; lastFlow = t;
         }
