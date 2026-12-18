@@ -430,12 +430,7 @@ void tempTick(uint32_t ms) {   // 2초마다 변환 요청, 0.8초 뒤 읽기 (�
 // ---------------- 이벤트 파형 저장 (플로우시스템 연구용) ----------------
 // (b6) 수전 파형은 매번 특징값을 계산해 /ev 에 올리고(수전 패턴 대조용), 3초 조각(wf)은 snipAll·등록 시간·하루 표본 수로 정함.
 //      뒤쪽 샘플이 모이는 즉시 링에서 꺼내 두므로 통신이 몇 초 막혀도 링(10초)에 덮이지 않음.
-struct Cap {
-  bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0;
-  float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true;
-  bool isSig = false, sendWf = true; uint32_t evMs = 0, reqMs = 0; float mag = 0; uint16_t dur = 0; char name[24] = "";
-  int16_t* buf = nullptr; int n = 0;
-};
+// 저장 대기 칸 Cap 은 snip.h 에 있음(아두이노가 함수 머리를 파일 위로 올리기 때문)
 Cap capQ[6];
 int wfDay = -1, wfValveN = 0, wfSigN = 0, evN = 0; uint32_t capLost = 0;
 void wfDayRoll(uint32_t t) {

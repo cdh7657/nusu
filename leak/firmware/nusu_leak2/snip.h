@@ -27,6 +27,14 @@ static inline bool snipCut(const int16_t* ring, uint32_t ringLen, uint32_t ringN
   return true;
 }
 
+// 장치의 파형 저장 대기 칸 하나(밸브 파형·수전 조각 함께 씀). nusu_leak2.ino 가 씀
+struct Cap {
+  bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0;
+  float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true;
+  bool isSig = false, sendWf = true; uint32_t evMs = 0, reqMs = 0; float mag = 0; uint16_t dur = 0; char name[24] = "";
+  int16_t* buf = nullptr; int n = 0;
+};
+
 struct SnipFeat {
   bool ok = false;
   float p0 = NAN;       // 바뀌기 전 압력(bar, 앞 0.05~0.45초 평균) = 그때 공급압. 2bar·3bar 차이를 서버가 맞춤
