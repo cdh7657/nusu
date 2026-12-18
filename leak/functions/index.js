@@ -348,7 +348,7 @@ exports.leakAdmin = onRequest({ region: REGION, cors: ["https://cdh7657.github.i
      "openThrOpen", "openThrClosed", "pGain", "pOff", "pmax", "mbId", "mbReg", "mbFmt", "mbScale", "mbUnit",
      // LK-2.1
      "kMax", "kMinWin", "tUnstable", "unsureMax", "coldC", "coldSec", "flowPos", "heatSec", "heatTests", "heatDayHits", "splitMaxLpm", "coldLockedSec", "trickleLearnSec", "fixMaxL", "fixMinSec", "fixMaxSec", "fixMaxGap", "fixN", "fixJit", "trickleStopFrac", "trickleStopSec", "riseFreeze",
-     "tSwap", "kReset", "wfValveDay", "wfSigDay", "freezeWarnC", "freezeIdleH",
+     "tSwap", "kReset", "wfValveDay", "wfSigDay", "snipAll", "evDay", "freezeWarnC", "freezeIdleH",
      // LK-2.2 전동볼밸브·J② 시험 일정
      "valveTimeoutMs", "valveRunMs", "valveSettleMs", "valveMa", "vFb", "vSwap", "vinMin", "vinDiv", "openCheckSec",
      "testEverySec", "testQuietSec", "qZero", "noTestSec", "fastDrop", "idleCloseAwaySec",

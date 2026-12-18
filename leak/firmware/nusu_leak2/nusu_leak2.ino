@@ -1,5 +1,10 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b6 (12/18 수전 패턴용 이벤트 조각, 모의만): 수전 열림·닫힘·계단형 파형마다 4,000회/초 링에서 3초 조각(앞 0.5초·뒤 2.5초,
+           1,000회/초)을 자르고 snip.h 로 특징값(압력 변화·10→90% 시간·최대 기울기·넘침·물망치 흔들림 크기와 주기·안정 시간·
+           앞뒤 유량)을 계산 → /leak/{코드}/ev/{시각_종류_ms} 에 특징값을 매번 올림. 3초 조각(wf)은 cfg snipAll=1(벤치판 기본)이면
+           매번, 0이면 하루 wfSigDay개까지 표본만, 수전 등록 시간에는 매번. 패턴 대조는 서버 몫, 누수 판단·잠금은 이 값을 안 씀.
+           상태에 압력 잡음 pn(10분 중 가장 조용한 1초의 4,000회/초 표준편차, mbar) — 벤치 첫날 잡음부터 확인용
   LK-2.3b (12/17 벤치 시험판, 브랜치 lk23-bench — 12/16 결정 반영. 모의시험만, 실물 벤치 전)
    - 밸브: 분리형 구동기 밸콘 AT12-3T + 볼밸브(cfg vType=1, 기본). 릴레이1(GPIO4) 하나만 씀, NC1 → 구동기 흰색.
            릴레이 꺼짐 = 열림, 켜짐 = 닫힘. 잠근 동안 릴레이를 계속 켜 둠(예전 판은 6초 뒤 꺼서 다시 열렸음).
@@ -80,10 +85,11 @@
 #include "esp_sleep.h"
 #include "core.h"
 #include "bench.h"
+#include "snip.h"
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b5"
+#define FW_VER "LK-2.3b6"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -137,6 +143,10 @@ bool tapOn = false; uint32_t tapOnMs = 0, lastSigMs = 0;
 static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘이 반대면 1
 static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
 static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
+static bool SNIP_ALL = true;   // (b6) 수전 조각을 매번 올림(벤치·설치 등록용). 실제품 평소는 0 → 특징값 + 하루 wfSigDay개 표본
+static int EV_DAY = 400;       // (b6) 하루 특징값 기록 상한(잡음으로 파형이 마구 잡힐 때 통신 보호)
+struct QSec { uint32_t ms; float q, q2; };   // (b6) 1초 유량 최근 16초 → 조각의 앞뒤 유량
+QSec qSec[16]; uint32_t qSecN = 0;
 Preferences nv;
 WebServer web(80);
 DNSServer dns;
@@ -158,6 +168,7 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t adcTask = nullptr;
 Sig sigQ[8]; volatile int sigN = 0;   // 압력 작업 → loop 로 넘기는 파형
 volatile bool adcOk = false;
+volatile float pnMin = 1e9f;          // (b6) 가장 조용한 1초의 4,000회/초 압력 표준편차(bar). 상태 보낼 때 비움
 // 원시 압력 링버퍼: 4,000회/초 × 10초. 값 = bar × 2000 (0.5mbar 단위, ±16bar)
 static const int RING = 40000;     // 10초 (전동볼밸브가 3~5초 돌기 때문에 늘림)
 int16_t ring[RING]; volatile uint32_t ringN = 0;   // 지금까지 쓴 개수
@@ -214,6 +225,7 @@ void IRAM_ATTR onDrdy() { BaseType_t w = pdFALSE; if (adcTask) vTaskNotifyGiveFr
 
 void adcLoop(void*) {
   uint32_t n = 0; float dec = 0; int decN = 0; float a4 = 0; int n4 = 0;
+  double ns1 = 0, ns2 = 0; int nsN = 0;   // (b6) 1초 동안 합·제곱합 → 잡음
   for (;;) {
     if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20))) { adcOk = false; continue; }
     int32_t c = adcReadCh0();
@@ -221,6 +233,8 @@ void adcLoop(void*) {
     adcOk = true;
     float q = p4 * 2000.0f; if (q > 32767) q = 32767; if (q < -32768) q = -32768;
     ring[ringN % RING] = (int16_t)lrintf(q); ringN = ringN + 1;
+    ns1 += p4; ns2 += (double)p4 * p4;
+    if (++nsN == FS_RAW) { double m = ns1 / nsN; float sd1 = (float)sqrt(fmax(0.0, ns2 / nsN - m * m)); if (sd1 < pnMin) pnMin = sd1; ns1 = ns2 = 0; nsN = 0; }
     a4 += p4; if (++n4 < 4) continue;      // 4개 평균 → 1,000회/초
     float p = a4 / 4; a4 = 0; n4 = 0;
     portENTER_CRITICAL(&mux); pFast = p; pAcc += p; pAccN++; portEXIT_CRITICAL(&mux);
@@ -414,49 +428,117 @@ void tempTick(uint32_t ms) {   // 2초마다 변환 요청, 0.8초 뒤 읽기 (�
 }
 
 // ---------------- 이벤트 파형 저장 (플로우시스템 연구용) ----------------
-struct Cap { bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0; float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true; };
-Cap capQ[3];
-int wfDay = -1, wfValveN = 0, wfSigN = 0;
+// (b6) 수전 파형은 매번 특징값을 계산해 /ev 에 올리고(수전 패턴 대조용), 3초 조각(wf)은 snipAll·등록 시간·하루 표본 수로 정함.
+//      뒤쪽 샘플이 모이는 즉시 링에서 꺼내 두므로 통신이 몇 초 막혀도 링(10초)에 덮이지 않음.
+struct Cap {
+  bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0;
+  float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true;
+  bool isSig = false, sendWf = true; uint32_t evMs = 0, reqMs = 0; float mag = 0; uint16_t dur = 0; char name[24] = "";
+  int16_t* buf = nullptr; int n = 0;
+};
+Cap capQ[6];
+int wfDay = -1, wfValveN = 0, wfSigN = 0, evN = 0; uint32_t capLost = 0;
+void wfDayRoll(uint32_t t) {
+  time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
+  if (lt.tm_yday != wfDay) { wfDay = lt.tm_yday; wfValveN = 0; wfSigN = 0; evN = 0; }
+}
+Cap* capSlot(const char* kind, uint32_t trigN, uint16_t pre, uint16_t post, uint8_t dec, uint32_t t) {
+  for (auto& c : capQ) if (!c.on) {
+    c = Cap(); c.on = true; c.trigN = trigN; c.pre = pre; c.post = post; c.dec = dec; strncpy(c.kind, kind, 13); c.kind[13] = 0;
+    c.t = t; c.tc = tcNow; c.th = thNow; c.st = core.st; c.vBefore = valveIsOpen; c.reqMs = millis();
+    return &c;
+  }
+  capLost++;
+  return nullptr;
+}
 void capRequest(const char* kind, uint32_t trigN, uint16_t pre, uint16_t post, uint8_t dec, uint32_t t, bool isValve) {
   if (!t) return;
-  time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
-  if (lt.tm_yday != wfDay) { wfDay = lt.tm_yday; wfValveN = 0; wfSigN = 0; }
+  wfDayRoll(t);
   if (isValve ? (wfValveN >= WF_VALVE_DAY) : (wfSigN >= WF_SIG_DAY)) return;
-  for (auto& c : capQ) if (!c.on) {
-    c.on = true; c.trigN = trigN; c.pre = pre; c.post = post; c.dec = dec; strncpy(c.kind, kind, 13); c.kind[13] = 0;
-    c.t = t; c.tc = tcNow; c.th = thNow; c.st = core.st; c.vBefore = valveIsOpen;
-    if (isValve) wfValveN++; else wfSigN++;
-    return;
-  }
+  if (capSlot(kind, trigN, pre, post, dec, t)) { if (isValve) wfValveN++; else wfSigN++; }
+}
+// 수전 파형 하나: 특징값은 매번(하루 evDay까지), 3초 조각은 snipAll·등록 시간이면 매번, 아니면 하루 wfSigDay개
+void snipRequest(const Sig& s, uint32_t trigN, uint32_t t, bool learn, const String& name) {
+  if (!t) return;
+  wfDayRoll(t);
+  if (evN >= EV_DAY) return;
+  bool wf = SNIP_ALL || learn || wfSigN < WF_SIG_DAY;
+  Cap* c = capSlot(s.type == SIG_OPEN ? "open" : s.type == SIG_CLOSE ? "close" : "step", trigN, SNIP_PRE * 4, (SNIP_N - SNIP_PRE) * 4, 4, t);
+  if (!c) return;
+  c->isSig = true; c->sendWf = wf; c->evMs = s.tMs; c->mag = s.mag; c->dur = s.durMs;
+  if (learn) { strncpy(c->name, name.c_str(), 23); c->name[23] = 0; }
+  evN++; if (wf && !SNIP_ALL && !learn) wfSigN++;
 }
 const char* stName(uint8_t s);
 int db(const char* method, const String& path, const String& body = "", String* out = nullptr);
 String num(float v, int d = 2);
 extern String code;
-void capService() {   // 뒤쪽 샘플이 다 모이면 꺼내서 올림 (한 번에 하나)
+String jsonEsc(const char* s) { String o; for (; *s; s++) { if (*s == '"' || *s == '\\') o += '\\'; if ((uint8_t)*s >= 0x20) o += *s; } return o; }
+// 3초 조각(또는 밸브 파형) 올리기. feat 가 있으면 특징값도 같이 넣음
+void sendWfRec(const Cap& c, uint32_t t, const String& feat) {
+  size_t olen = 0; mbedtls_base64_encode(nullptr, 0, &olen, (const uint8_t*)c.buf, c.n * 2);
+  char* b64 = (char*)malloc(olen + 1);
+  if (b64 && mbedtls_base64_encode((uint8_t*)b64, olen + 1, &olen, (const uint8_t*)c.buf, c.n * 2) == 0) {
+    b64[olen] = 0;
+    String b = String("{\"t\":") + t + ",\"kind\":\"" + c.kind + "\",\"fs\":" + (FS_RAW / c.dec) + ",\"pre\":" + (c.pre / c.dec) +
+               ",\"n\":" + c.n + ",\"scale\":0.0005,\"tc\":" + num(c.tc, 2) + ",\"th\":" + num(c.th, 2) + ",\"st\":\"" + stName(c.st) +
+               "\",\"valveBefore\":\"" + (c.vBefore ? "open" : "closed") + "\",\"fw\":\"" FW_VER "\"" + (feat.length() ? ",\"f\":" + feat : String("")) +
+               ",\"d\":\"" + b64 + "\"}";
+    int r = db("PUT", "/leak/" + code + "/wf/" + String(t) + "_" + c.kind, b, nullptr);
+    Serial.printf("[파형] %s %d개 → %d\n", c.kind, c.n, r);
+  }
+  free(b64);
+}
+// 수전 조각의 특징값 JSON (업로드 형식 제안은 leak/sim4/업로드형식_제안.md)
+String snipJson(const Cap& c, uint32_t tEv) {
+  SnipFeat f = snipFeatures(c.buf, c.n, SNIP_PRE, SNIP_SCALE);
+  int32_t rel[16]; float q[16], qb[16]; int k = 0; String qs = "[";
+  uint32_t from = qSecN > 16 ? qSecN - 16 : 0;
+  for (uint32_t i = from; i < qSecN; i++) {
+    const QSec& e = qSec[i % 16]; int32_t r = (int32_t)(e.ms - c.evMs);
+    if (r < -2500 || r > 6000) continue;
+    rel[k] = r; q[k] = e.q; qb[k] = e.q2; k++;
+    if (qs.length() > 1) qs += ",";
+    qs += String("[") + r + "," + num(e.q, 2) + "," + num(e.q2, 2) + "]";
+  }
+  qs += "]";
+  SnipFlow fl = snipFlow(rel, q, qb, k);
+  String j = String("{\"t\":") + tEv + ",\"kind\":\"" + c.kind + "\",\"ms\":" + c.evMs + ",\"ok\":" + (f.ok ? "true" : "false") +
+             ",\"p0\":" + num(f.p0, 3) + ",\"p1\":" + num(f.p1, 3) + ",\"dp\":" + num(f.dp, 3) + ",\"t1090\":" + f.t1090 +
+             ",\"slope\":" + num(f.slope, 2) + ",\"over\":" + num(f.over, 3) + ",\"osc\":" + num(f.osc, 3) + ",\"oscMs\":" + f.oscMs +
+             ",\"settle\":" + f.settleMs + ",\"noise\":" + num(f.noise * 1000, 1) + ",\"mag\":" + num(c.mag, 3) + ",\"dur\":" + c.dur +
+             ",\"q0\":" + num(fl.q0, 2) + ",\"q1\":" + num(fl.q1, 2) + ",\"tq90\":" + fl.tq90 + ",\"b0\":" + num(fl.b0, 2) + ",\"b1\":" + num(fl.b1, 2) +
+             ",\"qs\":" + qs + ",\"valve\":\"" + (c.vBefore ? "open" : "closed") + "\",\"st\":\"" + stName(c.st) + "\",\"tc\":" + num(c.tc, 1) +
+             ",\"th\":" + num(c.th, 1) + ",\"wf\":" + (c.sendWf ? "true" : "false") + (c.name[0] ? ",\"name\":\"" + jsonEsc(c.name) + "\"" : String("")) +
+             ",\"fw\":\"" FW_VER "\"}";
+  return j;
+}
+void capService() {
+  // 1) 뒤쪽 샘플이 다 모인 것은 바로 링에서 꺼내 둠
   for (auto& c : capQ) {
-    if (!c.on) continue;
-    uint32_t endN = c.trigN + c.post;
-    if (ringN < endN) continue;
+    if (!c.on || c.buf) continue;
     uint32_t startN = c.trigN >= c.pre ? c.trigN - c.pre : 0;
-    if (ringN - startN > (uint32_t)RING - 400) { c.on = false; continue; }  // 이미 덮어씀(통신이 오래 막힘)
-    int n = (endN - startN) / c.dec;
-    int16_t* buf = (int16_t*)malloc(n * 2); if (!buf) { c.on = false; continue; }
-    for (int i = 0; i < n; i++) {
-      int32_t a = 0; for (int k = 0; k < c.dec; k++) a += ring[(startN + i * c.dec + k) % RING];
-      buf[i] = (int16_t)(a / c.dec);
+    int n = (c.pre + c.post) / c.dec;
+    if (ringN < startN + (uint32_t)n * c.dec) continue;
+    c.buf = (int16_t*)malloc(n * 2);
+    if (!c.buf || !snipCut(ring, RING, ringN, startN, n, c.dec, c.buf)) {   // 메모리 없음 또는 이미 덮어씀(통신이 오래 막힘)
+      free(c.buf); c.buf = nullptr; c.on = false; capLost++; continue;
     }
-    size_t olen = 0; mbedtls_base64_encode(nullptr, 0, &olen, (const uint8_t*)buf, n * 2);
-    char* b64 = (char*)malloc(olen + 1);
-    if (b64 && mbedtls_base64_encode((uint8_t*)b64, olen + 1, &olen, (const uint8_t*)buf, n * 2) == 0) {
-      b64[olen] = 0;
-      String b = String("{\"t\":") + c.t + ",\"kind\":\"" + c.kind + "\",\"fs\":" + (FS_RAW / c.dec) + ",\"pre\":" + (c.pre / c.dec) +
-                 ",\"n\":" + n + ",\"scale\":0.0005,\"tc\":" + num(c.tc, 2) + ",\"th\":" + num(c.th, 2) + ",\"st\":\"" + stName(c.st) +
-                 "\",\"valveBefore\":\"" + (c.vBefore ? "open" : "closed") + "\",\"fw\":\"" FW_VER "\",\"d\":\"" + b64 + "\"}";
-      int r = db("PUT", "/leak/" + code + "/wf/" + String(c.t) + "_" + c.kind, b, nullptr);
-      Serial.printf("[파형] %s %d개 → %d\n", c.kind, n, r);
-    }
-    free(b64); free(buf); c.on = false;
+    c.n = n;
+  }
+  // 2) 꺼내 둔 것 하나를 올림. 수전 조각은 파형 뒤 5.6초의 1초 유량까지 기다렸다가 특징값과 함께
+  for (auto& c : capQ) {
+    if (!c.on || !c.buf) continue;
+    if (c.isSig && (int32_t)(millis() - (c.evMs + 5600)) < 0) continue;
+    if (c.isSig) {
+      uint32_t lag = c.reqMs - c.evMs; uint32_t tEv = c.t - lag / 1000;   // 파형 시작 시각(초)
+      String f = snipJson(c, tEv);
+      char key[40]; snprintf(key, sizeof(key), "%lu_%s_%03lu", (unsigned long)tEv, c.kind, (unsigned long)(c.evMs % 1000));
+      int r = db("PUT", "/leak/" + code + "/ev/" + key, f, nullptr);
+      Serial.printf("[조각] %s 특징 → %d\n", c.kind, r);
+      if (c.sendWf) sendWfRec(c, tEv, f);
+    } else sendWfRec(c, c.t, "");
+    free(c.buf); c.buf = nullptr; c.on = false;
     return;
   }
 }
@@ -574,8 +656,10 @@ void sendStatus(uint32_t t) {
              ",\"secLost\":" + secLog.lost + ",\"autoProtect\":" + (core.c.autoProtect ? "true" : "false") + ",\"flowPos\":" + (int)core.c.flowPos +
              ",\"t2\":" + num(t2Now, 1) + ",\"q2\":" + num(q2Now) + ",\"pulses2\":" + fp2.total + ",\"noAnsLock\":" + (int)core.c.noAnsLock +
              ",\"tsNeed\":" + (int)core.c.tsNeed + ",\"ts\":" + tsList() +
+             ",\"pn\":" + num(pnMin < 1e8f ? pnMin * 1000 : NAN, 1) + ",\"evDay\":" + evN + ",\"capLost\":" + capLost + ",\"snipAll\":" + (SNIP_ALL ? "true" : "false") +
              ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt + "}";
   db("PUT", "/leak/" + code + "/st", b);
+  pnMin = 1e9f;   // 다음 10분의 가장 조용한 1초를 새로 잼
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
 }
 
@@ -634,6 +718,7 @@ void pullCfg() {
   c.riseFreeze = jnum(js, "riseFreeze", c.riseFreeze);
   T_SWAP = jnum(js, "tSwap", T_SWAP) != 0;
   WF_VALVE_DAY = jnum(js, "wfValveDay", WF_VALVE_DAY); WF_SIG_DAY = jnum(js, "wfSigDay", WF_SIG_DAY);
+  SNIP_ALL = jnum(js, "snipAll", SNIP_ALL) != 0; EV_DAY = jnum(js, "evDay", EV_DAY);   // (b6)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
   VALVE_SETTLE_MS = jnum(js, "valveSettleMs", VALVE_SETTLE_MS); VALVE_MA = jnum(js, "valveMa", VALVE_MA);
@@ -882,11 +967,10 @@ void loop() {
     Sig sigs[8]; int ns;
     portENTER_CRITICAL(&mux); ns = sigN; memcpy(sigs, sigQ, sizeof(Sig) * ns); sigN = 0; uint32_t rn = ringN; portEXIT_CRITICAL(&mux);
     if (valveSettling(millis())) ns = 0;   // 밸브가 도는 동안·직후 압력 변화는 수전 파형이 아님
-    // 수전 파형 저장: 파형 시작 0.5초 전부터 2.5초 뒤까지, 1,000회/초로 줄여서
+    // 수전 파형 조각: 파형 시작 0.5초 전부터 2.5초 뒤까지, 1,000회/초로 줄여서 + 특징값 (b6)
     for (int i = 0; i < ns; i++) {
       uint32_t back = (millis() - sigs[i].tMs) * (FS_RAW / 1000);
-      if (back < rn) capRequest(sigs[i].type == SIG_OPEN ? "open" : sigs[i].type == SIG_CLOSE ? "close" : "step",
-                                rn - back, FS_RAW / 2, FS_RAW * 5 / 2, 4, t, false);
+      if (back < rn) snipRequest(sigs[i], rn - back, t, C.learnUntil > t, C.learnName);
     }
     if (flowWave()) {   // 유량계 대신: 수전 열림 파형~닫힘 파형 사이와 파형 뒤 1분은 "쓰는 중"(1L/분), 나머지는 0
       uint32_t m = millis();
@@ -898,6 +982,7 @@ void loop() {
       if (tapOn && m - tapOnMs > 30UL * 60 * 1000) tapOn = false;   // 닫힘 파형을 놓쳤을 때 30분 뒤 풀림
       qNow = (tapOn || (lastSigMs && m - lastSigMs < 60000)) ? 1.0f : 0.0f;
     }
+    qSec[qSecN % 16] = {millis(), qNow, q2Now}; qSecN++;   // (b6) 조각 앞뒤 유량용
     if (t) {
       time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
       Inputs in;
