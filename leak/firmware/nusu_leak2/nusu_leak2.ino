@@ -1,5 +1,11 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b7 (12/23 복지 안부 확인 받침, 모의만): 판단·잠금은 그대로(core.h 안 바꿈). 서버가 '평소 물 사용 흐름'과 비교하도록 올리는 것만 보탬.
+           - 1시간 기록(/hist)에 n(그 시간 장치가 돈 초)·u(흐름 시작 횟수)·f(첫 흐름 시작 시각)·t2Min·thMin
+           - 흐름이 시작되면 /flows/{시작}에 on:true를 바로 올리고, 끝나면 같은 자리를 끝 기록으로 덮음(오래 흐름은 서버가 봄)
+           - 오래(cfg useIdleSec, 기본 30분) 물을 안 쓰다 쓰기 시작하면 상태를 바로 올림 → 서버가 연락 흐름을 바로 멈춤
+           - 와이파이가 끊긴 동안 1시간·흐름·시험 기록을 RAM에 모아 두고(1시간 48칸·나머지 32칸) 다시 붙으면 차례로 올림
+             (껐다 켜면 모아 둔 것은 사라짐 → 상태의 pend·pendLost로 서버가 앎). 상태 주기 cfg stEvery(기본 600초)
   LK-2.3b6 (12/18 수전 패턴용 이벤트 조각, 모의만): 수전 열림·닫힘·계단형 파형마다 4,000회/초 링에서 3초 조각(앞 0.5초·뒤 2.5초,
            1,000회/초)을 자르고 snip.h 로 특징값(압력 변화·10→90% 시간·최대 기울기·넘침·물망치 흔들림 크기와 주기·안정 시간·
            앞뒤 유량)을 계산 → /leak/{코드}/ev/{시각_종류_ms} 에 특징값을 매번 올림. 3초 조각(wf)은 cfg snipAll=1(벤치판 기본)이면
@@ -86,10 +92,11 @@
 #include "core.h"
 #include "bench.h"
 #include "snip.h"
+#include "pend.h"   // (b7) 못 올린 기록 칸(Arduino 자동 선언 때문에 헤더에 둠)
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b6"
+#define FW_VER "LK-2.3b7"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -144,7 +151,9 @@ static bool     V_SWAP = false;           // 실물 배선에서 열림·닫힘�
 static bool T_SWAP = false;     // 온도센서 냉·온수가 바뀌었으면 1
 static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0이면 끔)
 static bool SNIP_ALL = true;   // (b6) 수전 조각을 매번 올림(벤치·설치 등록용). 실제품 평소는 0 → 특징값 + 하루 wfSigDay개 표본
-static int EV_DAY = 400;       // (b6) 하루 특징값 기록 상한(잡음으로 파형이 마구 잡힐 때 통신 보호)
+static int EV_DAY = 400;
+static uint32_t USE_IDLE_SEC = 1800;   // (b7) 이만큼 안 쓰다 쓰기 시작하면 상태를 바로 올림
+static uint32_t ST_EVERY = 600;        // (b7) 상태(하트비트) 주기 초       // (b6) 하루 특징값 기록 상한(잡음으로 파형이 마구 잡힐 때 통신 보호)
 struct QSec { uint32_t ms; float q, q2; };   // (b6) 1초 유량 최근 16초 → 조각의 앞뒤 유량
 QSec qSec[16]; uint32_t qSecN = 0;
 Preferences nv;
@@ -575,7 +584,32 @@ uint32_t doneOpen = 0, doneTest = 0, doneAck = 0, doneClose = 0;
 float qNow = 0, pNow = 0;
 
 // 1시간 기록
-struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99; uint32_t closedSec = 0, n = 0; uint16_t opens = 0, sigs = 0; } H;
+struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99, thMin = 99, t2Min = 99; uint32_t closedSec = 0, n = 0, f = 0; uint16_t opens = 0, sigs = 0, u = 0; } H;
+
+// (b7) 와이파이가 끊겼을 때 못 올린 기록을 모아 두었다가 다시 올림. 같은 자리(경로)는 새 것만 남김
+static Pend pendH[48], pendO[32]; static uint8_t pendHn = 0, pendOn = 0; static uint32_t pendLost = 0;
+static void pendDrop(Pend* q, uint8_t& n, const String& path) {
+  for (int i = 0; i < n; i++) if (path == q[i].path) { memmove(&q[i], &q[i + 1], sizeof(Pend) * (n - i - 1)); n--; i--; }
+}
+static void pendAdd(Pend* q, uint8_t& n, uint8_t cap, const String& path, const String& body) {
+  if (path.length() >= sizeof(q[0].path) || body.length() >= sizeof(q[0].body)) { pendLost++; return; }
+  if (n >= cap) { memmove(&q[0], &q[1], sizeof(Pend) * (cap - 1)); n = cap - 1; pendLost++; }   // 가장 오래된 것 버림
+  strcpy(q[n].path, path.c_str()); strcpy(q[n].body, body.c_str()); n++;
+}
+// 1시간(hour=true)·흐름·시험 기록 올리기: 못 올리면 모아 둠
+int dbKeep(const String& path, const String& body, bool hour) {
+  Pend* q = hour ? pendH : pendO; uint8_t& n = hour ? pendHn : pendOn;
+  pendDrop(q, n, path);
+  int r = WiFi.status() == WL_CONNECTED ? db("PUT", path, body) : -1;
+  if (r != 200) pendAdd(q, n, hour ? 48 : 32, path, body);
+  return r;
+}
+// 다시 붙었을 때 한 번에 하나씩(오래된 것부터, 1시간 기록 먼저)
+void pendFlush() {
+  Pend* q = pendHn ? pendH : pendO; uint8_t& n = pendHn ? pendHn : pendOn;
+  if (!n) return;
+  if (db("PUT", q[0].path, q[0].body) == 200) { memmove(&q[0], &q[1], sizeof(Pend) * (n - 1)); n--; }
+}
 
 // 배운 온도 계수는 껐다 켜도 남게 저장
 struct KSave { float k1, k2; int32_t kn; double aa, ab, bb, ap, bp; };
@@ -607,7 +641,7 @@ void sendTest(uint32_t t, uint32_t t0, float p0, uint32_t heat, const Out& o) {
              ",\"p\":" + num(pNow, 3) + ",\"rate\":" + num(dur > 0 ? (p0 - pNow) / dur * 60.0f : 0, 4) +
              ",\"heatSec\":" + heat + ",\"flowPos\":" + (int)core.c.flowPos + ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"t2\":" + num(t2Now, 1) +
              ",\"away\":" + (C.away ? "true" : "false") + ",\"next\":\"" + stName(core.st) + "\"}";
-  db("PUT", "/leak/" + code + "/tests/" + String(t0), b);
+  dbKeep("/leak/" + code + "/tests/" + String(t0), b, false);
 }
 
 // 흐름 한 번(물 쓰기 한 번) 기록: 시작·길이·양·최대·수전 신호로 시작했는지. 변기 샘(일정 간격 소량)·보충수 패턴 분석용
@@ -615,7 +649,11 @@ struct { bool on = false; uint32_t t0 = 0, last = 0; float L = 0, peak = 0, L2 =
 void flowEpisode(uint32_t t) {
   if (flowWave()) { FE.on = false; return; }                     // 압력 파형 방식은 유량을 못 재므로 안 남김
   if (qNow >= core.c.qMin) {
-    if (!FE.on) { FE.on = true; FE.t0 = t; FE.L = 0; FE.L2 = 0; FE.peak = 0; FE.sig = core.startHadSig; FE.closed = false; }
+    if (!FE.on) {
+      FE.on = true; FE.t0 = t; FE.L = 0; FE.L2 = 0; FE.peak = 0; FE.sig = core.startHadSig; FE.closed = false;
+      H.u++; if (!H.f) H.f = t;   // (b7) 그 시간 흐름 시작 횟수·첫 시작
+      dbKeep("/leak/" + code + "/flows/" + String(t), String("{\"t\":") + t + ",\"on\":true,\"sig\":" + (FE.sig ? "true" : "false") + "}", false);   // (b7) 흐름 시작 바로
+    }
     FE.L += qNow / 60.0f; if (!isnan(q2Now)) FE.L2 += q2Now / 60.0f; if (qNow > FE.peak) FE.peak = qNow; FE.last = t; if (!valveIsOpen) FE.closed = true;
   } else if (FE.on && t - FE.last >= 10) {
     FE.on = false;
@@ -623,7 +661,7 @@ void flowEpisode(uint32_t t) {
                ",\"sig\":" + (FE.sig ? "true" : "false") + ",\"closed\":" + (FE.closed ? "true" : "false") +
                (isnan(q2Now) ? String("") : String(",\"L2\":") + num(FE.L2, 2)) +
                (core.mkKindT && core.mkKindT + 15 >= t ? String(",\"boiler\":\"") + (core.mkKind == 1 ? "makeup" : "hot") + "\"" : String("")) + "}";   // F2 판정(보충수/온수)   // closed: 밸브가 잠긴 동안 흐름(보충수)
-    db("PUT", "/leak/" + code + "/flows/" + String(FE.t0), b);
+    dbKeep("/leak/" + code + "/flows/" + String(FE.t0), b, false);   // 시작 기록을 끝 기록으로 덮음
   }
 }
 
@@ -652,6 +690,7 @@ void sendStatus(uint32_t t) {
              ",\"t2\":" + num(t2Now, 1) + ",\"q2\":" + num(q2Now) + ",\"pulses2\":" + fp2.total + ",\"noAnsLock\":" + (int)core.c.noAnsLock +
              ",\"tsNeed\":" + (int)core.c.tsNeed + ",\"ts\":" + tsList() +
              ",\"pn\":" + num(pnMin < 1e8f ? pnMin * 1000 : NAN, 1) + ",\"evDay\":" + evN + ",\"capLost\":" + capLost + ",\"snipAll\":" + (SNIP_ALL ? "true" : "false") +
+             ",\"pend\":" + (pendHn + pendOn) + ",\"pendLost\":" + pendLost + ",\"stEvery\":" + ST_EVERY +
              ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt + "}";
   db("PUT", "/leak/" + code + "/st", b);
   pnMin = 1e9f;   // 다음 10분의 가장 조용한 1초를 새로 잼
@@ -664,8 +703,10 @@ void sendHour() {
              ",\"closed\":" + H.closedSec + ",\"opens\":" + H.opens + ",\"sigs\":" + H.sigs +
              (H.qMinNight < 999 ? String(",\"qNight\":") + num(H.qMinNight, 3) : String("")) +
              (H.tcMin < 99 ? String(",\"tcMin\":") + num(H.tcMin, 1) + ",\"tcMax\":" + num(H.tcMax, 1) : String("")) +
-             (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) : String("")) + "}";
-  db("PUT", "/leak/" + code + "/hist/" + String(H.key), b);
+             (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) + ",\"thMin\":" + num(H.thMin, 1) : String("")) +
+             (H.t2Min < 99 ? String(",\"t2Min\":") + num(H.t2Min, 1) : String("")) +
+             ",\"n\":" + H.n + ",\"u\":" + H.u + (H.f ? String(",\"f\":") + H.f : String("")) + "}";   // (b7) n: 그 시간 돈 초, u: 흐름 시작 횟수, f: 첫 흐름 시작
+  dbKeep("/leak/" + code + "/hist/" + String(H.key), b, true);
 }
 
 // 1초 압력 묶음 올리기: { t: 시작 시각(초), n, dt: 1, valve, st, flow, pm: [mbar…] }  (압력 오류는 null)
@@ -714,6 +755,7 @@ void pullCfg() {
   T_SWAP = jnum(js, "tSwap", T_SWAP) != 0;
   WF_VALVE_DAY = jnum(js, "wfValveDay", WF_VALVE_DAY); WF_SIG_DAY = jnum(js, "wfSigDay", WF_SIG_DAY);
   SNIP_ALL = jnum(js, "snipAll", SNIP_ALL) != 0; EV_DAY = jnum(js, "evDay", EV_DAY);   // (b6)
+  USE_IDLE_SEC = jnum(js, "useIdleSec", USE_IDLE_SEC); ST_EVERY = jnum(js, "stEvery", ST_EVERY); if (ST_EVERY < 60) ST_EVERY = 60;   // (b7)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
   VALVE_SETTLE_MS = jnum(js, "valveSettleMs", VALVE_SETTLE_MS); VALVE_MA = jnum(js, "valveMa", VALVE_MA);
@@ -1021,7 +1063,11 @@ void loop() {
       if (pNow >= 0) { if (pNow < H.pMin) H.pMin = pNow; if (pNow > H.pMax) H.pMax = pNow; }
       if (!valveIsOpen) H.closedSec++;
       if (!isnan(tcNow)) { if (tcNow < H.tcMin) H.tcMin = tcNow; if (tcNow > H.tcMax) H.tcMax = tcNow; }
-      if (!isnan(thNow) && thNow > H.thMax) H.thMax = thNow;
+      if (!isnan(thNow)) { if (thNow > H.thMax) H.thMax = thNow; if (thNow < H.thMin) H.thMin = thNow; }
+      if (!isnan(t2Now) && t2Now < H.t2Min) H.t2Min = t2Now;   // (b7)
+      { static uint32_t prevUse = 0;   // (b7) 오래 안 쓰다 쓰기 시작 → 상태 바로(서버가 안부 연락을 바로 멈춤)
+        if (core.lastFlow && core.lastFlow != prevUse) { bool wake = !prevUse || core.lastFlow - prevUse >= USE_IDLE_SEC; prevUse = core.lastFlow;
+          if (wake && WiFi.status() == WL_CONNECTED) { sendStatus(t); lastStatus = millis(); } } }
       if (valveIsOpen && lt.tm_hour >= 2 && lt.tm_hour < 5 && qNow >= 0 && qNow < H.qMinNight) H.qMinNight = qNow;
 
       // 1초 기록: 물 안 쓸 때 + 밸브가 잠겨 있거나 움직이는 동안 + 움직인 뒤 1분(잠금 전후 압력 곡선, 잠긴 동안 보충수 흐름).
@@ -1037,7 +1083,8 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     uint32_t t = nowEpoch();
     if (t && !booted) { booted = true; pullCfg(); sendStatus(t); sendPowerLog(); lastStatus = lastCfg = ms; }
-    if (t && ms - lastStatus >= 600000UL) { lastStatus = ms; sendStatus(t); }
+    if (t && ms - lastStatus >= ST_EVERY * 1000UL) { lastStatus = ms; sendStatus(t); }
+    { static uint32_t lastPend = 0; if (t && ms - lastPend >= 2000UL) { lastPend = ms; pendFlush(); } }   // (b7) 못 올린 기록 다시
     if (ms - lastCfg >= 3600000UL) { lastCfg = ms; pullCfg(); }
     // 잠긴 동안·확인 질문 중엔 자주(5초), 평소엔 20초마다 명령 확인
     uint32_t every = (!valveIsOpen || core.askT || C.learnUntil > t) ? 5000UL : 20000UL;
