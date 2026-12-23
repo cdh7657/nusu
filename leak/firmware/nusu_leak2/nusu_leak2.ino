@@ -3,6 +3,7 @@
   LK-2.3b7 (12/23 복지 안부 확인 받침, 모의만): 판단·잠금은 그대로(core.h 안 바꿈). 서버가 '평소 물 사용 흐름'과 비교하도록 올리는 것만 보탬.
            - 1시간 기록(/hist)에 n(그 시간 장치가 돈 초)·u(흐름 시작 횟수)·f(첫 흐름 시작 시각)·t2Min·thMin
            - 흐름이 시작되면 /flows/{시작}에 on:true를 바로 올리고, 끝나면 같은 자리를 끝 기록으로 덮음(오래 흐름은 서버가 봄)
+           - 상태에 lastOpen(마지막 수전 열림 파형 시각): 변기 샘처럼 저절로 생긴 흐름을 사람 사용에서 빼려면 lastUse 대신 이것
            - 오래(cfg useIdleSec, 기본 30분) 물을 안 쓰다 쓰기 시작하면 상태를 바로 올림 → 서버가 연락 흐름을 바로 멈춤
            - 와이파이가 끊긴 동안 1시간·흐름·시험 기록을 RAM에 모아 두고(1시간 48칸·나머지 32칸) 다시 붙으면 차례로 올림
              (껐다 켜면 모아 둔 것은 사라짐 → 상태의 pend·pendLost로 서버가 앎). 상태 주기 cfg stEvery(기본 600초)
@@ -682,7 +683,7 @@ void sendStatus(uint32_t t) {
              ",\"away\":" + (C.away ? "true" : "false") + ",\"trickle\":" + (C.trickle ? "true" : "false") +
              ",\"rssi\":" + WiFi.RSSI() + ",\"fw\":\"" FW_VER "\",\"kind\":\"v2\"" +
              ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"tN\":" + tCount +
-             ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn +
+             ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"lastOpen\":" + core.lastOpenSig + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn +
              ",\"vRuns\":" + vRuns + ",\"vFault\":" + vFault + ",\"vLastMs\":" + vLastMs +
              ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone +
              ",\"vType\":" + V_TYPE + ",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pulses\":" + fp.total +
