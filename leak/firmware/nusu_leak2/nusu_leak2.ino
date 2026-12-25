@@ -1,5 +1,10 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b8 (12/26 대표 결정 "추천대로 해", 모의만): 알림 두 가지만 보탬. 잠금 동작은 b7 그대로
+           - relock_soon: 누수 잠금을 고객이 앱에서 연 뒤 2시간(overrideSec)이 끝나기 10분 전(cfg relockWarnSec) 미리 알림.
+             2시간이 끝나면 예전처럼 다음 잠금 시험에서 누수가 남아 있으면 다시 잠금. 그 10분 동안 다시 '열기'를 눌러도 지금 동작은 바뀌지 않음
+           - heat_off: 실내 온도 센서 없이 TS2·TS3로 '난방이 오래 꺼진 것 같아요'. TS2 5℃ 밑인데 물 안 쓸 때 TS3가 6℃ 넘게 오른 적(난방 점화)이
+             8시간 없으면(cfg heatOffSec·heatOffT2·heatRise). 켠 뒤 점화를 한 번도 못 봤으면 안 냄(상태 heatSeen). 집 비움 중엔 안 냄
   LK-2.3b7 (12/23 복지 안부 확인 받침, 모의만): 판단·잠금은 그대로(core.h 안 바꿈). 서버가 '평소 물 사용 흐름'과 비교하도록 올리는 것만 보탬.
            - 1시간 기록(/hist)에 n(그 시간 장치가 돈 초)·u(흐름 시작 횟수)·f(첫 흐름 시작 시각)·t2Min·thMin
            - 흐름이 시작되면 /flows/{시작}에 on:true를 바로 올리고, 끝나면 같은 자리를 끝 기록으로 덮음(오래 흐름은 서버가 봄)
@@ -97,7 +102,7 @@
 #include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 
-#define FW_VER "LK-2.3b7"
+#define FW_VER "LK-2.3b8"
 static const char* DB_URL = "https://daewon-booking-default-rtdb.asia-southeast1.firebasedatabase.app";
 static const char* APP_URL = "https://cdh7657.github.io/nusu/?go=leak&dev=";
 
@@ -683,7 +688,7 @@ void sendStatus(uint32_t t) {
              ",\"away\":" + (C.away ? "true" : "false") + ",\"trickle\":" + (C.trickle ? "true" : "false") +
              ",\"rssi\":" + WiFi.RSSI() + ",\"fw\":\"" FW_VER "\",\"kind\":\"v2\"" +
              ",\"tc\":" + num(tcNow, 1) + ",\"th\":" + num(thNow, 1) + ",\"tN\":" + tCount +
-             ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"lastOpen\":" + core.lastOpenSig + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn +
+             ",\"autoLock\":" + (core.c.autoLock ? "true" : "false") + ",\"lastUse\":" + core.lastFlow + ",\"lastOpen\":" + core.lastOpenSig + ",\"heatSeen\":" + (core.heatOff.seen ? "true" : "false") + ",\"lastBurn\":" + core.heatOff.lastBurn + ",\"k1\":" + num(core.k1, 3) + ",\"k2\":" + num(core.k2, 3) + ",\"kn\":" + core.kn +
              ",\"vRuns\":" + vRuns + ",\"vFault\":" + vFault + ",\"vLastMs\":" + vLastMs +
              ",\"lock\":" + core.lockKind() + ",\"lastTestDone\":" + core.lastTestDone +
              ",\"vType\":" + V_TYPE + ",\"flow\":\"" + (flowWave() ? "wave" : FLOW_SRC == 2 ? "rs485" : "pulse") + "\",\"pulses\":" + fp.total +
@@ -756,6 +761,8 @@ void pullCfg() {
   T_SWAP = jnum(js, "tSwap", T_SWAP) != 0;
   WF_VALVE_DAY = jnum(js, "wfValveDay", WF_VALVE_DAY); WF_SIG_DAY = jnum(js, "wfSigDay", WF_SIG_DAY);
   SNIP_ALL = jnum(js, "snipAll", SNIP_ALL) != 0; EV_DAY = jnum(js, "evDay", EV_DAY);   // (b6)
+  c.relockWarnSec = jnum(js, "relockWarnSec", c.relockWarnSec); c.heatOffSec = jnum(js, "heatOffSec", c.heatOffSec);   // (b8)
+  c.heatOffT2 = jnum(js, "heatOffT2", c.heatOffT2); c.heatRise = jnum(js, "heatRise", c.heatRise);
   USE_IDLE_SEC = jnum(js, "useIdleSec", USE_IDLE_SEC); ST_EVERY = jnum(js, "stEvery", ST_EVERY); if (ST_EVERY < 60) ST_EVERY = 60;   // (b7)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);

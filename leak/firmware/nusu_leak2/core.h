@@ -105,12 +105,12 @@ enum State { ST_OPEN = 0, ST_HOLD = 1, ST_CLOSED_OK = 2, ST_LEAK_HELD = 3, ST_OV
 enum Alert {
   AL_NONE = 0, AL_BURST, AL_UNEXPLAINED, AL_RESIDUAL, AL_CONTINUOUS, AL_AWAY_USE,
   AL_HOLD_LEAK, AL_CLOSED_DROP, AL_VALVE_FAULT, AL_NIGHT_FLOW, AL_SENSOR, AL_PROTECT,
-  AL_COLD, AL_TRICKLE_STOP, AL_PRESS_RISE, AL_TEMP_UNSURE, AL_HEAT_LEAK, AL_COLD_LOCKED, AL_FIXTURE, AL_HOT_LEAK, AL_TEMP_FAULT, AL_COUNT
+  AL_COLD, AL_TRICKLE_STOP, AL_PRESS_RISE, AL_TEMP_UNSURE, AL_HEAT_LEAK, AL_COLD_LOCKED, AL_FIXTURE, AL_HOT_LEAK, AL_TEMP_FAULT, AL_RELOCK_SOON, AL_HEAT_OFF, AL_COUNT
 };
 static const char* ALERT_NAME[AL_COUNT] = {"", "burst", "unexplained", "residual", "continuous", "away_use",
                                            "hold_leak", "closed_drop", "valve_fault", "night_flow", "sensor", "protect",
                                            "cold", "trickle_stop", "press_rise", "temp_unsure", "heat_leak", "cold_locked", "fixture_leak",
-                                           "hot_leak", "temp_fault"};
+                                           "hot_leak", "temp_fault", "relock_soon", "heat_off"};   // (b8) relock_soon·heat_off: 알림만, 잠금과 상관없음
 // 12/17 누수 의심 위치(1차 규칙). 알림마다 붙여 보내고, 출동 뒤 실제 위치와 짝지어 쌓는다
 //   잠금 뒤 압력 하락 = 집 안 급수배관(밸브 뒤, 하락 속도로 크기) · 일정 간격 소량 흐름·잠근 뒤 남는 흐름 = 변기·수전
 //   밸브가 잠겼는데 흐름 계속(유량센서가 밸브 앞일 때) = 난방배관(알림만)
@@ -197,6 +197,34 @@ struct Cfg {
   float drawRate = 0.3f;      // 멈추기 전 하강이 분당 이만큼 이상 빨랐으면 보일러 보충(일부만 빨고 멈춘 것 포함). 온도로 식는 하강은 이보다 느림(추정)
   // 온도센서: 있어야 할 센서(1 TS1·2 TS2·4 온수)가 tempFaultSec 넘게 안 읽히면 temp_fault(점검). 설치 때 찾은 센서로 정함
   uint8_t tsNeed = 0; uint32_t tempFaultSec = 300;
+  // ---- 12/26 대표 결정 (b8) ----
+  // 누수 잠금을 고객이 연 뒤 overrideSec(2시간)이 끝나기 relockWarnSec 전에 미리 알림. 0이면 끔. 잠금 동작은 그대로
+  uint32_t relockWarnSec = 600;
+  // 난방 오래 꺼짐(알림만, 실내 온도 센서 없음): TS2가 heatOffT2 밑인데 물을 안 쓰는 동안 TS3가 heatRise 넘게 오른 적(보일러 난방 점화)이
+  //   heatOffSec 동안 없으면 heat_off. 집 비움 중엔 안 보냄. heatOffSec 0이면 끔. 값은 모의로 정한 추천값(실주택 확인 전)
+  uint32_t heatOffSec = 8 * 3600; float heatOffT2 = 5.0f, heatRise = 6.0f;
+};
+
+// (b8) 난방 오래 꺼짐 찾기. 1분마다 TS3를 10칸에 담아, 물을 안 쓴 10분 동안 TS3가 heatRise 넘게 오르면 '난방 점화'로 봄.
+//   TS2가 heatOffT2 밑으로 내려간 뒤(또는 마지막 점화 뒤) heatOffSec 동안 점화가 없으면 true(알림 낼 때)
+struct HeatOff {
+  float th[10]; bool dry[10]; uint8_t i = 0, n = 0; uint32_t lastMin = 0, lastBurn = 0, coldSince = 0;
+  bool seen = false;   // 켠 뒤 점화를 한 번이라도 봤는지. 못 봤으면 TS3가 난방에 반응 안 하는 집일 수 있어 알림 안 냄(헛알림 막음, 상태에 보고)
+  bool step(const Cfg& c, uint32_t t, float th3, float t2, bool waterOn, bool away) {
+    if (!lastBurn) lastBurn = t;                                   // 켠 직후엔 기준 시간만큼 기다림
+    if (!lastMin || t - lastMin >= 60) {
+      lastMin = t;
+      if (isnan(th3)) { n = 0; lastBurn = t; return false; }        // TS3가 없으면 판단 안 함
+      th[i] = th3; dry[i] = !waterOn; i = (i + 1) % 10; if (n < 10) n++;
+      float mn = 1e9f; bool allDry = true;
+      for (int k = 0; k < n; k++) { if (th[k] < mn) mn = th[k]; if (!dry[k]) allDry = false; }
+      if (allDry && th3 - mn >= c.heatRise) { lastBurn = t; seen = true; }   // 물 쓰는 중 오르는 건 온수 → 점화로 안 셈
+    } else if (waterOn) dry[(i + 9) % 10] = false;
+    if (!c.heatOffSec || !seen || away || isnan(t2) || t2 >= c.heatOffT2) { coldSince = 0; return false; }
+    if (!coldSince) coldSince = t;
+    uint32_t since = lastBurn > coldSince ? lastBurn : coldSince;   // 추워진 뒤부터 셈(여름·가을 내내 점화 없던 것은 안 셈)
+    return t - since >= c.heatOffSec;
+  }
 };
 
 struct Inputs {
@@ -245,6 +273,8 @@ struct Core {
     return 1;
   }
   uint32_t askT = 0; bool acked = false;   // 확인 질문을 보낸 시각, 고객 응답
+  bool ovFromLeak = false, ovWarned = false;  // (b8) 이번 '열기'가 누수 잠금을 푼 것인지, 미리 알림을 보냈는지
+  HeatOff heatOff;                            // (b8)
   // 온도 보정
   float k1 = 0, k2 = 0; int kn = 0;              // 냉수·온수 계수(bar/℃), 배운 구간 수
   double sAA = 0, sAB = 0, sBB = 0, sAP = 0, sBP = 0;
@@ -444,6 +474,9 @@ struct Core {
     float tf = isnan(in.tc) ? in.t2 : (isnan(in.t2) ? in.tc : fminf(in.tc, in.t2));
     if (valveOpen && !isnan(tf) && tf < c.coldC) { if (!coldSince) coldSince = t; if (t - coldSince >= c.coldSec) { o.info = tf; fire(o, AL_COLD, t, 12 * 3600); } }
     else coldSince = 0;
+    // (b8) 난방 오래 꺼짐(알림만). 12시간에 한 번
+    { bool wOn = q >= c.qMin || (!isnan(in.q2) && in.q2 >= c.qMin);
+      if (heatOff.step(c, t, in.th, in.t2, wOn, in.away)) { o.info = in.t2; fire(o, AL_HEAT_OFF, t, 12 * 3600); } }
     // 잠긴 채 배관이 차가워짐(집 비움 잠금·누수 잠금): 알림만. 열기·출동은 고객이 고름(자동으로 열지 않음)
     if (!valveOpen && st != ST_HOLD && !isnan(tf) && tf < c.coldC) {
       if (!coldLkSince) coldLkSince = t;
@@ -488,14 +521,17 @@ struct Core {
     awayPrev = in.away;
 
     // 고객 "열기"
-    if (in.cmdOpen && (st != ST_OPEN && st != ST_OVERRIDE)) { doOpen(o, t, false); go(ST_OVERRIDE, t); return o; }
+    if (in.cmdOpen && (st != ST_OPEN && st != ST_OVERRIDE)) { ovFromLeak = (st == ST_LEAK_HELD); ovWarned = false; doOpen(o, t, false); go(ST_OVERRIDE, t); return o; }
     if (in.cmdOpen && st == ST_OPEN) { go(ST_OVERRIDE, t); }
     if (in.cmdClose && valveOpen) { doClose(o, t, in.p); awayLock = false; go(ST_LEAK_HELD, t); askT = 0; return o; }  // 고객 "잠그기" = 누수 잠금(고객이 "열기"로 품)
 
     switch (st) {
       case ST_OPEN:
       case ST_OVERRIDE: {
-        if (st == ST_OVERRIDE && t - stSince >= c.overrideSec) go(ST_OPEN, t);
+        // (b8) 누수 잠금을 고객이 연 뒤 2시간이 끝나기 10분 전 미리 알림(잠금 동작은 그대로: 끝나면 다음 잠금 시험에서 누수면 다시 잠금)
+        if (st == ST_OVERRIDE && ovFromLeak && !ovWarned && c.relockWarnSec && c.relockWarnSec < c.overrideSec && t - stSince + c.relockWarnSec >= c.overrideSec) {
+          ovWarned = true; o.info = c.relockWarnSec / 60.0f; lastFire[AL_RELOCK_SOON] = 0; fire(o, AL_RELOCK_SOON, t); }
+        if (st == ST_OVERRIDE && t - stSince >= c.overrideSec) { go(ST_OPEN, t); ovFromLeak = false; }
         // 열린 뒤 압력 회복 확인(파형으로 연 경우)
         if (openedBySig && openedAt && t - openedAt == c.openCheckSec && !isnan(pSupply) && in.p < pSupply - 0.5f && qEff < c.qMin)
           fire(o, AL_VALVE_FAULT, t, 3600);
