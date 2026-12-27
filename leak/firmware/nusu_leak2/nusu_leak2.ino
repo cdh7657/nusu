@@ -1,5 +1,9 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b8 + 수격 기록 (12/27 대표 "추천대로 넘겨", 모의만): 수전 닫힘마다 2초 뒤 원본 4,000회/초 링에서 최고 압력을 잼(알림 없음).
+           1시간 기록에 hmN(닫힘 횟수)·hmMax(최고 압력 bar)·hmOver(범위 넘음 횟수), 상태에 하루 값 hmDay·hmDayMax·hmDayOver·hmLost,
+           닫힘 조각(ev)에 pk(최고)·pk0(바로 앞)·pkOver. 범위 넘음 = cfg hmOver(기본 11.8bar) 이상(센서 0~1.2MPa, ADC 맨 위).
+           압력파가 잦아드는 속도는 새로 계산하지 않음(3초 조각 원자료와 b6 특징값만). 누수 판정·잠금은 그대로
   LK-2.3b8 (12/26 대표 결정 "추천대로 해", 모의만): 알림 두 가지만 보탬. 잠금 동작은 b7 그대로
            - relock_soon: 누수 잠금을 고객이 앱에서 연 뒤 2시간(overrideSec)이 끝나기 10분 전(cfg relockWarnSec) 미리 알림.
              2시간이 끝나면 예전처럼 다음 잠금 시험에서 누수가 남아 있으면 다시 잠금. 그 10분 동안 다시 '열기'를 눌러도 지금 동작은 바뀌지 않음
@@ -159,7 +163,11 @@ static int WF_VALVE_DAY = 20, WF_SIG_DAY = 30;  // 하루 파형 저장 개수(0
 static bool SNIP_ALL = true;   // (b6) 수전 조각을 매번 올림(벤치·설치 등록용). 실제품 평소는 0 → 특징값 + 하루 wfSigDay개 표본
 static int EV_DAY = 400;
 static uint32_t USE_IDLE_SEC = 1800;   // (b7) 이만큼 안 쓰다 쓰기 시작하면 상태를 바로 올림
-static uint32_t ST_EVERY = 600;        // (b7) 상태(하트비트) 주기 초       // (b6) 하루 특징값 기록 상한(잡음으로 파형이 마구 잡힐 때 통신 보호)
+static uint32_t ST_EVERY = 600;        // (b7) 상태(하트비트) 주기 초
+static float HM_OVER = 11.8f;          // (b8 수격) 이 압력(bar) 넘으면 센서 범위 넘음으로 셈. MSO1412MP 0~1.2MPa, ADC 맨 위 근처
+// (b8 수격) 수전 닫힘마다 2초 뒤 원본 링에서 최고 압력을 잼(알림 없음, 기록만). 하루 상한 없음
+struct HmQ { uint32_t trigN; bool on; }; static HmQ hmQ[8];
+static uint32_t hmDayN = 0, hmDayOver = 0, hmLost = 0; static float hmDayMax = NAN;       // (b6) 하루 특징값 기록 상한(잡음으로 파형이 마구 잡힐 때 통신 보호)
 struct QSec { uint32_t ms; float q, q2; };   // (b6) 1초 유량 최근 16초 → 조각의 앞뒤 유량
 QSec qSec[16]; uint32_t qSecN = 0;
 Preferences nv;
@@ -450,7 +458,7 @@ Cap capQ[6];
 int wfDay = -1, wfValveN = 0, wfSigN = 0, evN = 0; uint32_t capLost = 0;
 void wfDayRoll(uint32_t t) {
   time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
-  if (lt.tm_yday != wfDay) { wfDay = lt.tm_yday; wfValveN = 0; wfSigN = 0; evN = 0; }
+  if (lt.tm_yday != wfDay) { wfDay = lt.tm_yday; wfValveN = 0; wfSigN = 0; evN = 0; hmDayN = 0; hmDayOver = 0; hmDayMax = NAN; }
 }
 Cap* capSlot(const char* kind, uint32_t trigN, uint16_t pre, uint16_t post, uint8_t dec, uint32_t t) {
   for (auto& c : capQ) if (!c.on) {
@@ -520,6 +528,7 @@ String snipJson(const Cap& c, uint32_t tEv) {
              ",\"q0\":" + num(fl.q0, 2) + ",\"q1\":" + num(fl.q1, 2) + ",\"tq90\":" + fl.tq90 + ",\"b0\":" + num(fl.b0, 2) + ",\"b1\":" + num(fl.b1, 2) +
              ",\"qs\":" + qs + ",\"valve\":\"" + (c.vBefore ? "open" : "closed") + "\",\"st\":\"" + stName(c.st) + "\",\"tc\":" + num(c.tc, 1) +
              ",\"th\":" + num(c.th, 1) + ",\"wf\":" + (c.sendWf ? "true" : "false") + (c.name[0] ? ",\"name\":\"" + jsonEsc(c.name) + "\"" : String("")) +
+             (isnan(c.pk) ? String("") : String(",\"pk\":") + num(c.pk, 2) + ",\"pk0\":" + num(c.pk0, 2) + ",\"pkOver\":" + (c.pkOver ? "true" : "false")) +   // (b8 수격)
              ",\"fw\":\"" FW_VER "\"}";
   return j;
 }
@@ -535,6 +544,13 @@ void capService() {
       free(c.buf); c.buf = nullptr; c.on = false; capLost++; continue;
     }
     c.n = n;
+    if (!strcmp(c.kind, "close")) {   // (b8 수격) 닫힘 조각에 원본 최고 압력을 붙임
+      int16_t pk; uint32_t at;
+      if (snipPeak(ring, RING, ringN, c.trigN > FS_RAW / 10 ? c.trigN - FS_RAW / 10 : 0, FS_RAW * 21 / 10 < c.post ? FS_RAW * 21 / 10 : c.post, pk, at)) {
+        c.pk = pk / 2000.0f; c.pkOver = c.pk >= HM_OVER;
+        c.pk0 = snipMean(ring, RING, ringN, c.trigN > FS_RAW / 2 ? c.trigN - FS_RAW / 2 : 0, FS_RAW * 4 / 10, 0.0005f);
+      }
+    }
   }
   // 2) 꺼내 둔 것 하나를 올림. 수전 조각은 파형 뒤 5.6초의 1초 유량까지 기다렸다가 특징값과 함께
   for (auto& c : capQ) {
@@ -550,6 +566,19 @@ void capService() {
     } else sendWfRec(c, c.t, "");
     free(c.buf); c.buf = nullptr; c.on = false;
     return;
+  }
+}
+
+void hmCount(float b);
+// (b8 수격) 닫힘 2초 뒤: 원본 4,000회/초에서 최고 압력 → 1시간·하루 횟수·최고값·범위 넘음
+void hmService() {
+  for (auto& h : hmQ) {
+    if (!h.on || ringN < h.trigN + FS_RAW * 2) continue;
+    h.on = false;
+    int16_t pk; uint32_t at;
+    if (!snipPeak(ring, RING, ringN, h.trigN > FS_RAW / 10 ? h.trigN - FS_RAW / 10 : 0, FS_RAW * 21 / 10, pk, at)) { hmLost++; continue; }
+    float b = pk / 2000.0f;
+    hmCount(b);
   }
 }
 
@@ -590,7 +619,12 @@ uint32_t doneOpen = 0, doneTest = 0, doneAck = 0, doneClose = 0;
 float qNow = 0, pNow = 0;
 
 // 1시간 기록
-struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99, thMin = 99, t2Min = 99; uint32_t closedSec = 0, n = 0, f = 0; uint16_t opens = 0, sigs = 0, u = 0; } H;
+struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99, thMin = 99, t2Min = 99; uint32_t closedSec = 0, n = 0, f = 0; uint16_t opens = 0, sigs = 0, u = 0, hmN = 0, hmOv = 0; float hmMax = 0; } H;
+// (b8 수격) 닫힘 한 번의 최고 압력을 1시간·하루 기록에 셈
+void hmCount(float b) {
+  H.hmN++; if (b > H.hmMax) H.hmMax = b; if (b >= HM_OVER) H.hmOv++;
+  hmDayN++; if (isnan(hmDayMax) || b > hmDayMax) hmDayMax = b; if (b >= HM_OVER) hmDayOver++;
+}
 
 // (b7) 와이파이가 끊겼을 때 못 올린 기록을 모아 두었다가 다시 올림. 같은 자리(경로)는 새 것만 남김
 static Pend pendH[48], pendO[32]; static uint8_t pendHn = 0, pendOn = 0; static uint32_t pendLost = 0;
@@ -696,6 +730,7 @@ void sendStatus(uint32_t t) {
              ",\"t2\":" + num(t2Now, 1) + ",\"q2\":" + num(q2Now) + ",\"pulses2\":" + fp2.total + ",\"noAnsLock\":" + (int)core.c.noAnsLock +
              ",\"tsNeed\":" + (int)core.c.tsNeed + ",\"ts\":" + tsList() +
              ",\"pn\":" + num(pnMin < 1e8f ? pnMin * 1000 : NAN, 1) + ",\"evDay\":" + evN + ",\"capLost\":" + capLost + ",\"snipAll\":" + (SNIP_ALL ? "true" : "false") +
+             ",\"hmDay\":" + hmDayN + ",\"hmDayMax\":" + num(hmDayMax, 2) + ",\"hmDayOver\":" + hmDayOver + ",\"hmLost\":" + hmLost +
              ",\"pend\":" + (pendHn + pendOn) + ",\"pendLost\":" + pendLost + ",\"stEvery\":" + ST_EVERY +
              ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt + "}";
   db("PUT", "/leak/" + code + "/st", b);
@@ -711,7 +746,8 @@ void sendHour() {
              (H.tcMin < 99 ? String(",\"tcMin\":") + num(H.tcMin, 1) + ",\"tcMax\":" + num(H.tcMax, 1) : String("")) +
              (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) + ",\"thMin\":" + num(H.thMin, 1) : String("")) +
              (H.t2Min < 99 ? String(",\"t2Min\":") + num(H.t2Min, 1) : String("")) +
-             ",\"n\":" + H.n + ",\"u\":" + H.u + (H.f ? String(",\"f\":") + H.f : String("")) + "}";   // (b7) n: 그 시간 돈 초, u: 흐름 시작 횟수, f: 첫 흐름 시작
+             ",\"n\":" + H.n + ",\"u\":" + H.u + (H.f ? String(",\"f\":") + H.f : String("")) +
+             (H.hmN ? String(",\"hmN\":") + H.hmN + ",\"hmMax\":" + num(H.hmMax, 2) + ",\"hmOver\":" + H.hmOv : String("")) + "}";   // (b8) 수격: 닫힘 횟수·최고 압력·범위 넘음   // (b7) n: 그 시간 돈 초, u: 흐름 시작 횟수, f: 첫 흐름 시작
   dbKeep("/leak/" + code + "/hist/" + String(H.key), b, true);
 }
 
@@ -763,6 +799,7 @@ void pullCfg() {
   SNIP_ALL = jnum(js, "snipAll", SNIP_ALL) != 0; EV_DAY = jnum(js, "evDay", EV_DAY);   // (b6)
   c.relockWarnSec = jnum(js, "relockWarnSec", c.relockWarnSec); c.heatOffSec = jnum(js, "heatOffSec", c.heatOffSec);   // (b8)
   c.heatOffT2 = jnum(js, "heatOffT2", c.heatOffT2); c.heatRise = jnum(js, "heatRise", c.heatRise);
+  HM_OVER = jnum(js, "hmOver", HM_OVER);   // (b8 수격)
   USE_IDLE_SEC = jnum(js, "useIdleSec", USE_IDLE_SEC); ST_EVERY = jnum(js, "stEvery", ST_EVERY); if (ST_EVERY < 60) ST_EVERY = 60;   // (b7)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
@@ -997,6 +1034,7 @@ void loop() {
   valveTick(ms);
   tempTick(ms);
   capService();
+  hmService();   // (b8 수격)
 
   // 1초마다 판정
   if (ms - lastSec >= 1000) {
@@ -1016,6 +1054,10 @@ void loop() {
     for (int i = 0; i < ns; i++) {
       uint32_t back = (millis() - sigs[i].tMs) * (FS_RAW / 1000);
       if (back < rn) snipRequest(sigs[i], rn - back, t, C.learnUntil > t, C.learnName);
+      if (back < rn && sigs[i].type == SIG_CLOSE) {   // (b8 수격) 닫힘은 조각 상한과 상관없이 모두 최고 압력을 잼
+        bool put = false; for (auto& h : hmQ) if (!h.on) { h.on = true; h.trigN = rn - back; put = true; break; }
+        if (!put) hmLost++;
+      }
     }
     if (flowWave()) {   // 유량계 대신: 수전 열림 파형~닫힘 파형 사이와 파형 뒤 1분은 "쓰는 중"(1L/분), 나머지는 0
       uint32_t m = millis();

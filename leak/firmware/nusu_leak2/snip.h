@@ -27,12 +27,28 @@ static inline bool snipCut(const int16_t* ring, uint32_t ringLen, uint32_t ringN
   return true;
 }
 
+// (b8 수격) 링의 원본(4,000회/초) [startN, startN+n) 에서 가장 높은 값과 그 자리. 아직 안 모였거나 덮어썼으면 false
+//   3초 조각은 4개 평균이라 날카로운 수격 꼭대기가 깎이므로, 최고 압력은 반드시 원본에서 잼
+static inline bool snipPeak(const int16_t* ring, uint32_t ringLen, uint32_t ringN, uint32_t startN, uint32_t n, int16_t& pk, uint32_t& at) {
+  if (ringN < startN + n || ringN - startN > ringLen - 400) return false;
+  pk = -32768; at = startN;
+  for (uint32_t i = 0; i < n; i++) { int16_t v = ring[(startN + i) % ringLen]; if (v > pk) { pk = v; at = startN + i; } }
+  return true;
+}
+// 링 원본 [startN, startN+n) 평균(bar). 덮어썼으면 NAN
+static inline float snipMean(const int16_t* ring, uint32_t ringLen, uint32_t ringN, uint32_t startN, uint32_t n, float scale) {
+  if (ringN < startN + n || ringN - startN > ringLen - 400 || !n) return NAN;
+  double a = 0; for (uint32_t i = 0; i < n; i++) a += ring[(startN + i) % ringLen];
+  return (float)(a / n * scale);
+}
+
 // 장치의 파형 저장 대기 칸 하나(밸브 파형·수전 조각 함께 씀). nusu_leak2.ino 가 씀
 struct Cap {
   bool on = false; uint32_t trigN = 0; uint16_t pre = 0, post = 0; uint8_t dec = 1; char kind[14] = ""; uint32_t t = 0;
   float tc = NAN, th = NAN; uint8_t st = 0; bool vBefore = true;
   bool isSig = false, sendWf = true; uint32_t evMs = 0, reqMs = 0; float mag = 0; uint16_t dur = 0; char name[24] = "";
   int16_t* buf = nullptr; int n = 0;
+  float pk = NAN, pk0 = NAN; bool pkOver = false;   // (b8) 닫힘 조각: 원본에서 잰 최고 압력·바로 앞 압력·센서 범위 넘음
 };
 
 struct SnipFeat {
