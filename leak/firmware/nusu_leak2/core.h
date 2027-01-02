@@ -187,6 +187,16 @@ struct Cfg {
   // F2 보충수·온수 (flowPos 2)
   uint32_t mkMaxSec = 120; float mkMaxL = 2.0f, mkDiff = 0.5f;   // 보충수: 2분·2L 이하, F1-F2 평균 차이 0.5L/분 미만, 수전 신호 없음
   uint8_t mkLearnDays = 7, mkMinN = 3, mkAbsN = 6; float mkMinL = 1.0f, mkAbsL = 6.0f;  // 7일 배운 뒤 평소의 2배(최소 3번·1L), 배우기 전엔 6번·6L
+  // (b8 1/2) 보충수 판정 보강: 그 흐름 동안 TS3가 mkThRise 넘게 오르면 온수로 봄(수전 신호를 놓친 짧은 온수 사용을 보충수로 세지 않음)
+  //   평소 값 지키기: 평소의 2배를 넘은 날은 '평소'에 안 넣음(누수가 천천히 늘어도 평소가 따라 올라가지 않게). mkRelearn일 넘게 이어지면 새 평소로 받아들임
+  bool mkTsRule = true; float mkThRise = 8.0f; bool mkFreeze = true; uint8_t mkRelearn = 14;
+  //   배운 뒤 판단은 최근 3일 합으로(하루 1~2번뿐이라 하루 단위는 우연히 2배가 잦음): 3일 횟수 ≥ 평소 3일의 2배 + mkMarginN(그리고 mkMinN3 이상)
+  //   또는 3일 양 ≥ 평소 3일의 2배 + mkMarginL. 배우기 전 7일은 예전처럼 하루 6번·6L
+  bool mk3Day = true; uint8_t mkMinN3 = 5, mkMarginN = 3; float mkMarginL = 3.0f;
+  //   평소 값: 처음 mkLearnDays일 평균, 그 뒤엔 평소의 1.5배+1번 안쪽인 날만 mkSlow일에 걸쳐 천천히 따라감(누수로 늘어난 날은 안 넣음)
+  float mkSlow = 30.0f;
+  //   갑자기 많이 늘면 3일을 기다리지 않게: 최근 12시간 보충 횟수 ≥ 평소 하루의 2배 + 2 (그리고 mkMinN12 이상)
+  uint8_t mkMinN12 = 4;
   uint8_t mkHidN = 3;         // 잠금 시험에서 보충수(압력이 멈춤)로 본 횟수가 24시간에 이만큼이면 heat_leak
   uint32_t hotSec = 300; float hotFrac = 0.8f;   // 수전 신호 없이 F2가 5분 넘게, 집 쪽 흐름의 80% 이상 → 온수 쪽인지 난방 쪽인지 가름
   float sigResetMax = 2.0f;   // 온수 잠금(닫힘 파형) 뒤 F2가 이보다 작게 계속되면 신호 없는 새 흐름으로 봄(보일러 점화 최소 유량 근처, 추정)
@@ -300,6 +310,10 @@ struct Core {
   uint32_t mkDayIdx = 0; uint16_t mkDayN = 0, mkHidDay = 0; float mkDayL = 0;   // 오늘(24시간 칸) 보충수 횟수·양, 시험으로 본 보충 횟수
   uint16_t mkHistN[7] = {0}; float mkHistL[7] = {0}; uint8_t mkHistCnt = 0, mkHistI = 0;   // 지난 날들(평소 보충수)
   uint8_t mkHidRun = 0;                          // 시험에서 보충수로 본 것이 연달아 몇 번
+  bool mkDayHigh = false; uint8_t mkSkip = 0;    // (b8) 오늘 평소의 2배를 넘었는지, 평소에서 뺀 날이 연달아 며칠
+  uint16_t mkRecN[2] = {0, 0}; float mkRecL[2] = {0, 0};   // (b8) 어제·그제 보충 횟수·양(평소에서 뺀 날도 그대로)
+  float mkBaseN = 0, mkBaseL = 0; bool mkBaseOk = false;      // (b8) 지켜 둔 평소 값(하루)
+  uint32_t mkTs[8] = {0}; uint8_t mkTi = 0;                   // (b8) 최근 보충 시각 8개(12시간 규칙)
   uint32_t mkHidTotal = 0, awayHoldOff = 0;      // 보충수로 본 잠금 총수(기록용), 집 비움 다시 잠그기를 미루는 시각(보일러가 물을 채우게)
   uint32_t obsT = 0; float obs[32]; uint8_t obsI = 0;   // 잠긴 채 압력이 빠진 뒤 지켜보기(보일러인지 누수인지)
   uint32_t hiT = 0;                              // 잠긴 압력이 기준 근처였던 마지막 시각(하강 속도 계산)
@@ -308,23 +322,40 @@ struct Core {
   uint32_t hotKnownT = 0, heatKnownT = 0;        // 온수 쪽 누수 / 난방(보충수 계속)으로 확인한 시각
   float f2Th0 = NAN, f2ThMax = NAN;              // F2 흐름 시작 때 TS3 온도, 그 뒤 최고값
   uint32_t tsBad[3] = {0, 0, 0};                 // 온도센서(TS1·TS2·온수)가 안 읽히기 시작한 시각
-  float mkAvgN() const { if (!mkHistCnt) return 0; float a = 0; for (int i = 0; i < mkHistCnt; i++) a += mkHistN[i]; return a / mkHistCnt; }
-  float mkAvgL() const { if (!mkHistCnt) return 0; float a = 0; for (int i = 0; i < mkHistCnt; i++) a += mkHistL[i]; return a / mkHistCnt; }
+  float mkAvgN() const { if (mkBaseOk && c.mkFreeze) return mkBaseN; if (!mkHistCnt) return 0; float a = 0; for (int i = 0; i < mkHistCnt; i++) a += mkHistN[i]; return a / mkHistCnt; }
+  float mkAvgL() const { if (mkBaseOk && c.mkFreeze) return mkBaseL; if (!mkHistCnt) return 0; float a = 0; for (int i = 0; i < mkHistCnt; i++) a += mkHistL[i]; return a / mkHistCnt; }
   // 24시간 칸 넘김: 지난 칸을 "평소"에 넣음(빠진 날은 0으로)
   void mkRoll(uint32_t t) {
     uint32_t idx = (t - schedBase) / 86400;
     while (mkDayIdx < idx) {
+      mkRecN[1] = mkRecN[0]; mkRecL[1] = mkRecL[0]; mkRecN[0] = mkDayN; mkRecL[0] = mkDayL;
+      // 최근 7일(기록용·배우는 동안 평소)
       mkHistN[mkHistI] = mkDayN; mkHistL[mkHistI] = mkDayL; mkHistI = (mkHistI + 1) % 7; if (mkHistCnt < 7) mkHistCnt++;
-      mkDayN = 0; mkDayL = 0; mkHidDay = 0; mkDayIdx++;
+      if (c.mkFreeze) {   // (b8) 지켜 둔 평소 값
+        if (!mkBaseOk) { if (mkHistCnt >= c.mkLearnDays) { float a = 0, b = 0; for (int i = 0; i < mkHistCnt; i++) { a += mkHistN[i]; b += mkHistL[i]; } mkBaseN = a / mkHistCnt; mkBaseL = b / mkHistCnt; mkBaseOk = true; } }
+        else if (!mkDayHigh && mkDayN <= 1.5f * mkBaseN + 1) { mkBaseN += (mkDayN - mkBaseN) / c.mkSlow; mkBaseL += (mkDayL - mkBaseL) / c.mkSlow; mkSkip = 0; }
+        else if (++mkSkip >= c.mkRelearn) {   // 2주 넘게 이어지면 새 평소(계절 바뀜 등). 그동안 알림은 하루 한 번씩 나갔음
+          float a = 0, b = 0; for (int i = 0; i < mkHistCnt; i++) { a += mkHistN[i]; b += mkHistL[i]; } mkBaseN = a / mkHistCnt; mkBaseL = b / mkHistCnt; mkSkip = 0; }
+      }
+      mkDayN = 0; mkDayL = 0; mkHidDay = 0; mkDayIdx++; mkDayHigh = false;
     }
   }
   // 보충수 한 번(F2로 봄). 평소보다 횟수·양이 늘면 난방배관 의심(알림만)
   void mkEvent(Out& o, uint32_t t, float vol) {
-    mkRoll(t); mkDayN++; mkDayL += vol;
+    mkRoll(t); mkDayN++; mkDayL += vol; mkTs[mkTi] = t; mkTi = (mkTi + 1) % 8;
     bool learned = mkHistCnt >= c.mkLearnDays;
-    float limN = learned ? fmaxf((float)c.mkMinN, 2.0f * mkAvgN()) : (float)c.mkAbsN;
-    float limL = learned ? fmaxf(c.mkMinL, 2.0f * mkAvgL()) : c.mkAbsL;
-    if (mkDayN >= limN || mkDayL >= limL) { o.info = mkDayN; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }
+    bool high;
+    if (learned && c.mk3Day) {   // (b8) 최근 3일 합
+      float n3 = mkDayN + mkRecN[0] + mkRecN[1], l3 = mkDayL + mkRecL[0] + mkRecL[1];
+      int n12 = 0; for (int i = 0; i < 8; i++) if (mkTs[i] && t - mkTs[i] < 12 * 3600) n12++;
+      high = n3 >= fmaxf((float)c.mkMinN3, 6.0f * mkAvgN() + c.mkMarginN) || l3 >= fmaxf(c.mkMinL, 6.0f * mkAvgL() + c.mkMarginL) ||
+             n12 >= fmaxf((float)c.mkMinN12, 2.0f * mkAvgN() + 2.0f);
+    } else {
+      float limN = learned ? fmaxf((float)c.mkMinN, 2.0f * mkAvgN()) : (float)c.mkAbsN;
+      float limL = learned ? fmaxf(c.mkMinL, 2.0f * mkAvgL()) : c.mkAbsL;
+      high = mkDayN >= limN || mkDayL >= limL;
+    }
+    if (high) { mkDayHigh = learned; o.info = mkDayN; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }
   }
   // 잠금 시험·집 비움 잠금 중 압력이 보일러 압력 근처에서 멈춤 = F2가 못 본 작은 보충수
   void mkHidden(Out& o, uint32_t t) {
@@ -550,10 +581,12 @@ struct Core {
           f2Last = t; f2Vol += q2 / 60.0f; f2Diff += fmaxf(0, q - q2); f2N++;
           lastBoilerSeen = t;                                // 이 흐름은 변기·수전 판정에서 뺌
         }
+        if (f2On && !isnan(in.th) && !isnan(f2ThMax)) f2ThMax = fmaxf(f2ThMax, in.th);   // (b8) 흐름 끝 10초 동안도 TS3를 봄(배관 온도가 늦게 오름)
         if (f2On && t - f2Last >= 10) {                      // F2 흐름 한 번 끝
           f2On = false;
           float dur = (float)(f2Last - f2Start + 1), diff = f2N ? f2Diff / f2N : 0;
-          bool mk = !f2Sig && diff < c.mkDiff && dur <= c.mkMaxSec && f2Vol <= c.mkMaxL;
+          bool thUp = c.mkTsRule && !isnan(f2Th0) && !isnan(f2ThMax) && f2ThMax - f2Th0 >= c.mkThRise;   // (b8) TS3가 올랐으면 온수
+          bool mk = !f2Sig && !thUp && diff < c.mkDiff && dur <= c.mkMaxSec && f2Vol <= c.mkMaxL;
           mkKind = mk ? 1 : 2; mkKindT = t; mkLastL = f2Vol; mkLastSec = dur;
           if (mk) mkEvent(o, t, f2Vol);
         }

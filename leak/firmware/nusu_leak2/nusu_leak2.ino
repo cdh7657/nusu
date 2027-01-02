@@ -1,5 +1,8 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b8 + 보충수 보강 (1/2 대표 "하드웨어팀에 넘겨", 모의만): F2 흐름 동안(끝 10초 포함) TS3가 3℃ 넘게 오르면 온수로 보고 보충수로 안 셈.
+           평소의 2배를 넘은 날은 '평소'에 안 넣음(천천히 늘어나는 난방배관 누수도 놓치지 않게, 14일 이어지면 새 평소). 1시간 기록에 mkN·mkL.
+           알림은 예전처럼 heat_leak(알림만, 잠금 없음)
   LK-2.3b8 + 수격 기록 (12/27 대표 "추천대로 넘겨", 모의만): 수전 닫힘마다 2초 뒤 원본 4,000회/초 링에서 최고 압력을 잼(알림 없음).
            1시간 기록에 hmN(닫힘 횟수)·hmMax(최고 압력 bar)·hmOver(범위 넘음 횟수), 상태에 하루 값 hmDay·hmDayMax·hmDayOver·hmLost,
            닫힘 조각(ev)에 pk(최고)·pk0(바로 앞)·pkOver. 범위 넘음 = cfg hmOver(기본 11.8bar) 이상(센서 0~1.2MPa, ADC 맨 위).
@@ -619,7 +622,7 @@ uint32_t doneOpen = 0, doneTest = 0, doneAck = 0, doneClose = 0;
 float qNow = 0, pNow = 0;
 
 // 1시간 기록
-struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99, thMin = 99, t2Min = 99; uint32_t closedSec = 0, n = 0, f = 0; uint16_t opens = 0, sigs = 0, u = 0, hmN = 0, hmOv = 0; float hmMax = 0; } H;
+struct Hour { uint32_t key = 0; float vol = 0, qMax = 0, pMin = 99, pMax = -1, qMinNight = 999, tcMin = 99, tcMax = -99, thMax = -99, thMin = 99, t2Min = 99; uint32_t closedSec = 0, n = 0, f = 0; uint16_t opens = 0, sigs = 0, u = 0, hmN = 0, hmOv = 0, mkN = 0; float hmMax = 0, mkL = 0; } H;
 // (b8 수격) 닫힘 한 번의 최고 압력을 1시간·하루 기록에 셈
 void hmCount(float b) {
   H.hmN++; if (b > H.hmMax) H.hmMax = b; if (b >= HM_OVER) H.hmOv++;
@@ -747,6 +750,7 @@ void sendHour() {
              (H.thMax > -99 ? String(",\"thMax\":") + num(H.thMax, 1) + ",\"thMin\":" + num(H.thMin, 1) : String("")) +
              (H.t2Min < 99 ? String(",\"t2Min\":") + num(H.t2Min, 1) : String("")) +
              ",\"n\":" + H.n + ",\"u\":" + H.u + (H.f ? String(",\"f\":") + H.f : String("")) +
+             (H.mkN ? String(",\"mkN\":") + H.mkN + ",\"mkL\":" + num(H.mkL, 2) : String("")) +   // (b8 1/2) 그 시간 F2 보충수 횟수·양
              (H.hmN ? String(",\"hmN\":") + H.hmN + ",\"hmMax\":" + num(H.hmMax, 2) + ",\"hmOver\":" + H.hmOv : String("")) + "}";   // (b8) 수격: 닫힘 횟수·최고 압력·범위 넘음   // (b7) n: 그 시간 돈 초, u: 흐름 시작 횟수, f: 첫 흐름 시작
   dbKeep("/leak/" + code + "/hist/" + String(H.key), b, true);
 }
@@ -800,6 +804,8 @@ void pullCfg() {
   c.relockWarnSec = jnum(js, "relockWarnSec", c.relockWarnSec); c.heatOffSec = jnum(js, "heatOffSec", c.heatOffSec);   // (b8)
   c.heatOffT2 = jnum(js, "heatOffT2", c.heatOffT2); c.heatRise = jnum(js, "heatRise", c.heatRise);
   HM_OVER = jnum(js, "hmOver", HM_OVER);   // (b8 수격)
+  c.mkTsRule = jnum(js, "mkTsRule", c.mkTsRule) != 0; c.mkThRise = jnum(js, "mkThRise", c.mkThRise);   // (b8 1/2 보충수)
+  c.mkFreeze = jnum(js, "mkFreeze", c.mkFreeze) != 0; c.mkRelearn = jnum(js, "mkRelearn", c.mkRelearn);
   USE_IDLE_SEC = jnum(js, "useIdleSec", USE_IDLE_SEC); ST_EVERY = jnum(js, "stEvery", ST_EVERY); if (ST_EVERY < 60) ST_EVERY = 60;   // (b7)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
@@ -1115,6 +1121,7 @@ void loop() {
       if (!isnan(tcNow)) { if (tcNow < H.tcMin) H.tcMin = tcNow; if (tcNow > H.tcMax) H.tcMax = tcNow; }
       if (!isnan(thNow)) { if (thNow > H.thMax) H.thMax = thNow; if (thNow < H.thMin) H.thMin = thNow; }
       if (!isnan(t2Now) && t2Now < H.t2Min) H.t2Min = t2Now;   // (b7)
+      { static uint32_t prevMkT = 0; if (core.mkKindT != prevMkT) { prevMkT = core.mkKindT; if (core.mkKind == 1) { H.mkN++; H.mkL += core.mkLastL; } } }   // (b8 1/2)
       { static uint32_t prevUse = 0;   // (b7) 오래 안 쓰다 쓰기 시작 → 상태 바로(서버가 안부 연락을 바로 멈춤)
         if (core.lastFlow && core.lastFlow != prevUse) { bool wake = !prevUse || core.lastFlow - prevUse >= USE_IDLE_SEC; prevUse = core.lastFlow;
           if (wake && WiFi.status() == WL_CONNECTED) { sendStatus(t); lastStatus = millis(); } } }
