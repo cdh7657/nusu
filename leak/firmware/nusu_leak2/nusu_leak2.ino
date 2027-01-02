@@ -1,5 +1,8 @@
 /*
   누수감지기 펌웨어 LK-2.2  (ESP32-S3, 보일러실 인입부 · 대원설비 기사 설치형)
+  LK-2.3b8 + 보충 방식 (1/2 19:55 대표 "넣어", 모의만): 설치 항목 cfg mkMode 0 자동·1 수동·2 모름. 수동 집은 신호 없고 TS3 안 오르는 보일러 쪽 흐름을
+           '수동 보충'(flows boiler:"manual")으로 기록·셈하고(최근 7일 3번 이상이면 heat_leak) 그 흐름을 가르는 잠금 시험을 안 함. 15분(mkManSec) 넘으면 heat_leak 알림만.
+           모름은 자동처럼 동작하고 상태에 mkGuess(auto·manual·unsure)만 보고(스스로 바꾸지 않음)
   LK-2.3b8 + 보충수 보강 (1/2 대표 "하드웨어팀에 넘겨", 모의만): F2 흐름 동안(끝 10초 포함) TS3가 3℃ 넘게 오르면 온수로 보고 보충수로 안 셈.
            평소의 2배를 넘은 날은 '평소'에 안 넣음(천천히 늘어나는 난방배관 누수도 놓치지 않게, 14일 이어지면 새 평소). 1시간 기록에 mkN·mkL.
            알림은 예전처럼 heat_leak(알림만, 잠금 없음)
@@ -703,7 +706,7 @@ void flowEpisode(uint32_t t) {
     String b = String("{\"t\":") + FE.t0 + ",\"dur\":" + (FE.last - FE.t0 + 1) + ",\"L\":" + num(FE.L, 2) + ",\"peak\":" + num(FE.peak, 2) +
                ",\"sig\":" + (FE.sig ? "true" : "false") + ",\"closed\":" + (FE.closed ? "true" : "false") +
                (isnan(q2Now) ? String("") : String(",\"L2\":") + num(FE.L2, 2)) +
-               (core.mkKindT && core.mkKindT + 15 >= t ? String(",\"boiler\":\"") + (core.mkKind == 1 ? "makeup" : "hot") + "\"" : String("")) + "}";   // F2 판정(보충수/온수)   // closed: 밸브가 잠긴 동안 흐름(보충수)
+               (core.mkKindT && core.mkKindT + 15 >= t ? String(",\"boiler\":\"") + (core.mkKind == 1 ? "makeup" : core.mkKind == 3 ? "manual" : "hot") + "\"" : String("")) + "}";   // F2 판정(보충수/온수)   // closed: 밸브가 잠긴 동안 흐름(보충수)
     dbKeep("/leak/" + code + "/flows/" + String(FE.t0), b, false);   // 시작 기록을 끝 기록으로 덮음
   }
 }
@@ -735,7 +738,8 @@ void sendStatus(uint32_t t) {
              ",\"pn\":" + num(pnMin < 1e8f ? pnMin * 1000 : NAN, 1) + ",\"evDay\":" + evN + ",\"capLost\":" + capLost + ",\"snipAll\":" + (SNIP_ALL ? "true" : "false") +
              ",\"hmDay\":" + hmDayN + ",\"hmDayMax\":" + num(hmDayMax, 2) + ",\"hmDayOver\":" + hmDayOver + ",\"hmLost\":" + hmLost +
              ",\"pend\":" + (pendHn + pendOn) + ",\"pendLost\":" + pendLost + ",\"stEvery\":" + ST_EVERY +
-             ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt + "}";
+             ",\"mkDay\":" + core.mkDayN + ",\"mkDayL\":" + num(core.mkDayL, 2) + ",\"mkHidDay\":" + core.mkHidDay + ",\"mkDays\":" + core.mkHistCnt +
+             ",\"mkMode\":" + (int)core.c.mkMode + ",\"mkAuto\":" + core.mkAutoN + ",\"mkFill\":" + core.mkFillN + ",\"mkGuess\":\"" + core.mkGuess(t) + "\"}";   // (b8 1/2) 보충 방식·짐작
   db("PUT", "/leak/" + code + "/st", b);
   pnMin = 1e9f;   // 다음 10분의 가장 조용한 1초를 새로 잼
   db("PUT", "/leakIndex/" + code + "/seen", String(t));
@@ -806,6 +810,7 @@ void pullCfg() {
   HM_OVER = jnum(js, "hmOver", HM_OVER);   // (b8 수격)
   c.mkTsRule = jnum(js, "mkTsRule", c.mkTsRule) != 0; c.mkThRise = jnum(js, "mkThRise", c.mkThRise);   // (b8 1/2 보충수)
   c.mkFreeze = jnum(js, "mkFreeze", c.mkFreeze) != 0; c.mkRelearn = jnum(js, "mkRelearn", c.mkRelearn);
+  c.mkMode = jnum(js, "mkMode", c.mkMode); c.mkManSec = jnum(js, "mkManSec", c.mkManSec); c.mkManN7 = jnum(js, "mkManN7", c.mkManN7);   // (b8 1/2) 설치 항목 보충 방식 0 자동·1 수동·2 모름
   USE_IDLE_SEC = jnum(js, "useIdleSec", USE_IDLE_SEC); ST_EVERY = jnum(js, "stEvery", ST_EVERY); if (ST_EVERY < 60) ST_EVERY = 60;   // (b7)
   // 전동볼밸브 (공급사 확정값이 나오면 관리화면 cfg 로 넣음)
   VALVE_TIMEOUT_MS = jnum(js, "valveTimeoutMs", VALVE_TIMEOUT_MS); VALVE_RUN_MS = jnum(js, "valveRunMs", VALVE_RUN_MS);
@@ -1121,7 +1126,7 @@ void loop() {
       if (!isnan(tcNow)) { if (tcNow < H.tcMin) H.tcMin = tcNow; if (tcNow > H.tcMax) H.tcMax = tcNow; }
       if (!isnan(thNow)) { if (thNow > H.thMax) H.thMax = thNow; if (thNow < H.thMin) H.thMin = thNow; }
       if (!isnan(t2Now) && t2Now < H.t2Min) H.t2Min = t2Now;   // (b7)
-      { static uint32_t prevMkT = 0; if (core.mkKindT != prevMkT) { prevMkT = core.mkKindT; if (core.mkKind == 1) { H.mkN++; H.mkL += core.mkLastL; } } }   // (b8 1/2)
+      { static uint32_t prevMkT = 0; if (core.mkKindT != prevMkT) { prevMkT = core.mkKindT; if (core.mkKind == 1 || core.mkKind == 3) { H.mkN++; H.mkL += core.mkLastL; } } }   // (b8 1/2)
       { static uint32_t prevUse = 0;   // (b7) 오래 안 쓰다 쓰기 시작 → 상태 바로(서버가 안부 연락을 바로 멈춤)
         if (core.lastFlow && core.lastFlow != prevUse) { bool wake = !prevUse || core.lastFlow - prevUse >= USE_IDLE_SEC; prevUse = core.lastFlow;
           if (wake && WiFi.status() == WL_CONNECTED) { sendStatus(t); lastStatus = millis(); } } }

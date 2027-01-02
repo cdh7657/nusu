@@ -197,6 +197,12 @@ struct Cfg {
   float mkSlow = 30.0f;
   //   갑자기 많이 늘면 3일을 기다리지 않게: 최근 12시간 보충 횟수 ≥ 평소 하루의 2배 + 2 (그리고 mkMinN12 이상)
   uint8_t mkMinN12 = 4;
+  // (b8 1/2 대표 "넣어") 설치 항목 '보충 방식': 0 자동(기본) · 1 수동 · 2 모름(자동처럼 동작, 흐름으로 짐작만 해서 상태에 보고)
+  //   수동 집: 수전 신호 없고 TS3 안 오르고 거의 다 보일러로 가는 F2 흐름은 길이·양과 상관없이 '수동 보충'으로 기록·셈(알림 기준은 보충수와 같음),
+  //   그 흐름을 가르려는 잠금 시험은 안 함. mkManSec(15분) 넘게 이어지면 '보충 밸브를 열어 둔 채'일 수 있어 heat_leak(알림만), 그 뒤엔 예전 규칙 그대로
+  uint8_t mkMode = 0; uint32_t mkManSec = 900;
+  //   수동 보충은 가끔(1~3주) 한 번에 많이 채우므로 양·하루 기준은 안 씀: 최근 7일에 mkManN7번 이상 채우면 heat_leak(알림만)
+  uint8_t mkManN7 = 3;
   uint8_t mkHidN = 3;         // 잠금 시험에서 보충수(압력이 멈춤)로 본 횟수가 24시간에 이만큼이면 heat_leak
   uint32_t hotSec = 300; float hotFrac = 0.8f;   // 수전 신호 없이 F2가 5분 넘게, 집 쪽 흐름의 80% 이상 → 온수 쪽인지 난방 쪽인지 가름
   float sigResetMax = 2.0f;   // 온수 잠금(닫힘 파형) 뒤 F2가 이보다 작게 계속되면 신호 없는 새 흐름으로 봄(보일러 점화 최소 유량 근처, 추정)
@@ -313,6 +319,14 @@ struct Core {
   bool mkDayHigh = false; uint8_t mkSkip = 0;    // (b8) 오늘 평소의 2배를 넘었는지, 평소에서 뺀 날이 연달아 며칠
   uint16_t mkRecN[2] = {0, 0}; float mkRecL[2] = {0, 0};   // (b8) 어제·그제 보충 횟수·양(평소에서 뺀 날도 그대로)
   float mkBaseN = 0, mkBaseL = 0; bool mkBaseOk = false;      // (b8) 지켜 둔 평소 값(하루)
+  uint32_t mkManTs[8] = {0}; uint8_t mkManI = 0;               // (b8) 최근 수동 보충 시각
+  uint32_t mkAutoN = 0, mkFillN = 0, mkFirstT = 0;            // (b8) 자동 보충 같은 흐름·손으로 채운 것 같은 흐름 횟수(켠 뒤), 처음 본 시각
+  // 보충 방식 짐작(모름 집용, 상태 보고만): 14일 넘게 보고 손 보충 같은 흐름 2번 이상이고 자동 같은 흐름의 2배 이상 = 수동, 자동 같은 흐름 5번 이상이고 손 보충 같은 흐름의 3배 이상 = 자동
+  const char* mkGuess(uint32_t t) const {
+    if (mkAutoN >= 5 && mkAutoN >= 3 * mkFillN) return "auto";
+    if (mkFirstT && t - mkFirstT >= 14 * 86400u && mkFillN >= 2 && mkFillN >= 2 * mkAutoN) return "manual";
+    return "unsure";
+  }
   uint32_t mkTs[8] = {0}; uint8_t mkTi = 0;                   // (b8) 최근 보충 시각 8개(12시간 규칙)
   uint32_t mkHidTotal = 0, awayHoldOff = 0;      // 보충수로 본 잠금 총수(기록용), 집 비움 다시 잠그기를 미루는 시각(보일러가 물을 채우게)
   uint32_t obsT = 0; float obs[32]; uint8_t obsI = 0;   // 잠긴 채 압력이 빠진 뒤 지켜보기(보일러인지 누수인지)
@@ -587,8 +601,18 @@ struct Core {
           float dur = (float)(f2Last - f2Start + 1), diff = f2N ? f2Diff / f2N : 0;
           bool thUp = c.mkTsRule && !isnan(f2Th0) && !isnan(f2ThMax) && f2ThMax - f2Th0 >= c.mkThRise;   // (b8) TS3가 올랐으면 온수
           bool mk = !f2Sig && !thUp && diff < c.mkDiff && dur <= c.mkMaxSec && f2Vol <= c.mkMaxL;
-          mkKind = mk ? 1 : 2; mkKindT = t; mkLastL = f2Vol; mkLastSec = dur;
+          bool fill = !f2Sig && !thUp && diff < c.mkDiff && !mk && !(hotKnownT && t - hotKnownT <= 1800);   // (b8) 손으로 채운 것 같은 흐름(길거나 많음)
+          if (!mkFirstT) mkFirstT = t;
+          if (mk) { mkAutoN++; }
+          if (fill) { mkFillN++; }
+          bool man = c.mkMode == 1 && fill;
+          mkKind = mk ? 1 : man ? 3 : 2; mkKindT = t; mkLastL = f2Vol; mkLastSec = dur;
           if (mk) mkEvent(o, t, f2Vol);
+          if (man) {   // (b8) 수동 보충: 최근 7일 횟수로만
+            mkRoll(t); mkManTs[mkManI] = t; mkManI = (mkManI + 1) % 8;
+            int n7 = 0; for (int i = 0; i < 8; i++) if (mkManTs[i] && t - mkManTs[i] < 7 * 86400u) n7++;
+            if (n7 >= c.mkManN7) { o.info = n7; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }
+          }
         }
         if (f2ok) mkRoll(t);
         // 집 비움 누적에서 보충수처럼 보이는 F2 흐름(신호 없음, 2분 이내)은 뺌
@@ -636,8 +660,10 @@ struct Core {
           if (f2Run && thHot && !(hotKnownT && t - hotKnownT <= 1800) && t - f2Start >= 60) { hotKnownT = t; heatKnownT = 0; }   // 난방으로 봤어도 출구가 데워지면 온수 쪽으로 고침
           bool hotNow = f2Run && hotKnownT && t - hotKnownT <= 1800;
           bool heatNow = f2Run && !hotNow && heatKnownT && t - heatKnownT <= 1800;
-          if (f2Run && !hotNow && !heatNow && t - f2Start >= c.hotSec) {
-            if (st == ST_OPEN && !in.trickle && in.p > 0) {
+          bool manWait = c.mkMode == 1 && f2Run && !hotNow && !heatNow && t - f2Start < c.mkManSec;   // (b8) 수동 집: 손 보충 중으로 봄
+          if (manWait) hotEp = true;          // 손 보충 중엔 설명 안 되는 흐름 알림·무응답 잠금 대상에서 뺌(15분까지)
+          if (f2Run && !hotNow && !heatNow && !manWait && t - f2Start >= c.hotSec) {
+            if (st == ST_OPEN && !in.trickle && in.p > 0 && c.mkMode != 1) {
               if (!lastSplit || t - lastSplit >= 600) { lastSplit = t; doClose(o, t, in.p); awayLock = in.away; go(ST_HOLD, t); splitHot = true; return o; }
             } else if (thOk) { heatKnownT = t; o.info = q2; fire(o, AL_HEAT_LEAK, t, 24 * 3600); heatNow = true; }   // 못 잠금 + 출구 안 데워짐 → 난방 쪽(알림만)
             else hotNow = true;     // 못 잠금 + TS3 없음 → 온수 쪽 누수로 알림(더 큰 피해 쪽)
@@ -736,7 +762,7 @@ struct Core {
             if (j == 2) {                                                    // 보충수(F2가 못 본 작은 흐름 포함)
               o.info = pc; obsT = 0; heatEnd(o, t); lastRes = 4; lastResT = t; lastTestDone = t; unsure = 0;
               mkHidden(o, t);
-              if (splitHot) { heatKnownT = t; o.info = mkHidDay; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }   // 보충수가 5분 넘게 계속 = 난방배관 누수 의심(알림만, 안 잠금)
+              if (splitHot) { mkFillN++; heatKnownT = t; o.info = mkHidDay; fire(o, AL_HEAT_LEAK, t, 24 * 3600); }   // (b8) 짐작용: 신호 없는 긴 보일러 쪽 흐름   // 보충수가 5분 넘게 계속 = 난방배관 누수 의심(알림만, 안 잠금)
               awayLock = false; doOpen(o, t, false); go(ST_OPEN, t);         // 잠근 채 두면 보일러가 물을 못 받음(겨울 난방 멈춤) → 엶
               break;
             }
